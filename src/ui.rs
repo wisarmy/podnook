@@ -27,8 +27,12 @@ use podnook_core::{
 
 use crate::theme;
 
+mod markdown;
 mod settings;
 pub use settings::settings;
+use self::markdown::{
+    TodoEditorState, absolute_image_paths, cleanup_todo_images, todo_row_title,
+};
 
 thread_local! {
     /// 搜索框的 ref：面板每次呼出时把键盘焦点放进去。
@@ -87,7 +91,7 @@ pub fn prepare_for_show() {
     STATE.with(|slot| {
         if let Some(state) = slot.borrow().as_ref() {
             if !state.editing.get()
-                && !state.todo_form.get()
+                && !state.todo_editor.is_open()
                 && state.source.get() != Source::History
             {
                 switch_source(state, Source::History);
@@ -127,8 +131,7 @@ struct State {
     edit_keyword: Signal<String>,
     placeholder_menu: Signal<bool>,
     placeholder_selected: Signal<usize>,
-    todo_form: Signal<bool>,
-    todo_form_id: Signal<Option<i64>>,
+    todo_editor: TodoEditorState,
     query: Signal<String>,
     filter: Signal<Option<ClipKind>>,
     selected: Signal<Option<i64>>,
@@ -265,8 +268,7 @@ pub fn shell() -> impl IntoElement {
         edit_keyword: signal(String::new()),
         placeholder_menu: signal(false),
         placeholder_selected: signal(0usize),
-        todo_form: signal(false),
-        todo_form_id: signal(None::<i64>),
+        todo_editor: TodoEditorState::new(),
         query,
         filter,
         selected,
@@ -339,7 +341,18 @@ pub fn shell() -> impl IntoElement {
         }
     });
 
-    bind_keys(&state, store);
+    on_key("mod+,", |_| crate::open_settings());
+    let key_state = state.clone();
+    let key_store = store.clone();
+    effect(move || {
+        // 打开待办编辑器时卸载列表快捷键，把方向键与 Markdown 快捷键完整交还给编辑器。
+        if key_state.todo_editor.is_open() {
+            let _ = key_state.todo_editor.focus_gen.get();
+            bind_todo_editor_keys(&key_state);
+        } else {
+            bind_keys(&key_state, key_store.clone());
+        }
+    });
     dynamic(move || shell_view(state.clone()))
 }
 
@@ -360,7 +373,7 @@ fn shell_view(state: State) -> impl IntoElement {
     if state.editing.get() {
         return root.child(snippet_form(state.clone()));
     }
-    if state.todo_form.get() {
+    if state.todo_editor.is_open() {
         return root.child(todo_form_view(state.clone()));
     }
     if state.edit_clip.get().is_some() {
@@ -534,140 +547,55 @@ fn snippet_form(state: State) -> impl IntoElement {
         )
 }
 
-/// 待办编辑态：单字段多行，和片段编辑共用 `edit_content`。
+/// 待办编辑态：所见即所得 Markdown 编辑器，支持 `⌘/` 切换源码。
 fn todo_form_view(state: State) -> impl IntoElement {
-    let content = state.edit_content;
     let back_state = state.clone();
-    let cancel_state = state.clone();
+    let discard_state = state.clone();
     let save_state = state.clone();
-    view()
-        .flex_1()
-        .flex_col()
-        .p_6()
-        .gap_4()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    view()
-                        .on_press(move |_event: &PressEvent| cancel_todo_editor(&back_state))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(7.0))
-                        .bg(theme::card())
-                        .border_1()
-                        .border_color(theme::border())
-                        .cursor_pointer()
-                        .child(
-                            text("←")
-                                .text_size(px(13.0))
-                                .text_color(theme::fg()),
-                        ),
-                )
-                .child(
-                    text(t!("todo.title"))
-                        .text_size(px(11.0))
-                        .text_color(theme::muted_fg()),
-                ),
-        )
-        .child(
-            view()
-                .flex_1()
-                .flex_col()
-                .rounded(px(8.0))
-                .bg(theme::glass_card())
-                .border_1()
-                .border_color(theme::border())
-                .p_3()
-                .child(
-                    input()
-                        .test_id("todo-body")
-                        .multiline(true)
-                        .flex_1()
-                        .value(content)
-                        .auto_correct(false)
-                        .on_change(move |value: &str| content.set(value.to_string()))
-                        .on_paste(move |event: &PasteEvent| {
-                            let mut body = content.get();
-                            let data = crate::history::data_directory();
-                            for file in &event.files {
-                                if !file.mime.starts_with("image/") {
-                                    continue;
-                                }
-                                if let Some(path) = data
-                                    .as_deref()
-                                    .and_then(|dir| save_todo_image(dir, file))
-                                {
-                                    body.push_str(&format!("\n![]({path})\n"));
-                                }
-                            }
-                            content.set(body);
-                        })
-                        .text_size(px(13.0))
-                        .text_color(theme::fg())
-                        .auto_focus(true),
-                ),
-        )
-        .child(
-            text(t!("todo.hint"))
-                .text_size(px(11.0))
-                .text_color(theme::muted_fg()),
-        )
-        .child(
-            view()
-                .flex_row()
-                .justify_end()
-                .gap_2()
-                .child(editor_button(t!("editor.cancel"), false, move || {
-                    cancel_todo_editor(&cancel_state)
-                }))
-                .child(editor_button(t!("snippet.save"), true, move || {
-                    save_todo_editor(&save_state)
-                })),
-        )
+    markdown::todo_editor_view(
+        state.todo_editor.clone(),
+        move || request_cancel_todo_editor(&back_state),
+        move || force_discard_todo_editor(&discard_state),
+        move || save_todo_editor(&save_state),
+    )
 }
 
 fn start_todo_editor(state: &State, todo: Option<Todo>) {
-    state.todo_form_id.set(todo.as_ref().map(|todo| todo.id));
-    state.edit_content
-        .set(todo.map(|todo| todo.title).unwrap_or_default());
+    let id = todo.as_ref().map(|todo| todo.id);
+    let body = todo.map(|todo| todo.title).unwrap_or_default();
     state.editing.set(false);
     state.placeholder_menu.set(false);
     state.actions_open.set(false);
-    state.todo_form.set(true);
+    state.todo_editor.open_with(id, body);
 }
 
-fn cancel_todo_editor(state: &State) {
-    if let Some(store) = crate::history::init() {
-        let original = state
-            .todo_form_id
-            .get()
-            .and_then(|id| {
-                store
-                    .list_todos()
-                    .ok()?
-                    .into_iter()
-                    .find(|todo| todo.id == id)
-            })
-            .map(|todo| todo.title)
-            .unwrap_or_default();
-        cleanup_todo_images(store.as_ref(), &state.edit_content.get(), &original);
+fn request_cancel_todo_editor(state: &State) {
+    if state.todo_editor.handle_escape_or_back() {
+        force_discard_todo_editor(state);
     }
-    state.todo_form.set(false);
+}
+
+fn force_discard_todo_editor(state: &State) {
+    if let Some(store) = crate::history::init() {
+        let original = state.todo_editor.initial_markdown.get();
+        let current = state.todo_editor.current_markdown();
+        cleanup_todo_images(store.as_ref(), &current, &original);
+    }
+    state.todo_editor.close();
+    let search = state.search;
+    set_timeout(Duration::from_millis(10), move || search.focus());
 }
 
 fn save_todo_editor(state: &State) {
     let Some(store) = crate::history::init() else {
         return;
     };
-    let body = state.edit_content.get();
+    let body = state.todo_editor.current_markdown();
     if body.trim().is_empty() {
         flash(state, t!("todo.empty"));
         return;
     }
-    let id = state.todo_form_id.get();
+    let id = state.todo_editor.todo_id.get();
     let previous = id
         .and_then(|id| {
             store
@@ -686,9 +614,11 @@ fn save_todo_editor(state: &State) {
             if let Some(previous) = previous {
                 cleanup_todo_images(store.as_ref(), &previous, &body);
             }
-            state.todo_form.set(false);
+            state.todo_editor.close();
             crate::history::bump();
             reload(state, store.as_ref());
+            let search = state.search;
+            set_timeout(Duration::from_millis(10), move || search.focus());
         }
         Err(e) => {
             log::error!("save todo: {e}");
@@ -1511,6 +1441,49 @@ fn uses_24_hour_clock() -> bool {
 
 // ---------------------------------------------------------------- 交互
 
+/// 待办编辑页打开时的专属快捷键：仅截获保存、退出、模式切换、链接与查找，
+/// 其余按键（方向键、Tab/⇧Tab、⌘B/⌘I/⌘E/⌘Z 等）完整留给编辑器。
+fn bind_todo_editor_keys(state: &State) {
+    let always = || KeyOptions {
+        when: When::Always,
+        ..KeyOptions::default()
+    };
+    let pass = || KeyOptions {
+        when: When::Always,
+        pass_through: true,
+        ..KeyOptions::default()
+    };
+
+    let s = state.clone();
+    on_key_with("mod+s", always(), move |_| save_todo_editor(&s));
+
+    let s = state.clone();
+    on_key_with("mod+enter", always(), move |_| save_todo_editor(&s));
+
+    let s = state.clone();
+    on_key_with("escape", always(), move |_| request_cancel_todo_editor(&s));
+
+    let s = state.clone();
+    on_key_with("mod+/", always(), move |_| {
+        s.todo_editor.toggle_source_mode();
+    });
+
+    let s = state.clone();
+    on_key_with("mod+k", always(), move |_| {
+        s.todo_editor.open_link_bar();
+    });
+
+    let s = state.clone();
+    on_key_with("mod+f", always(), move |_| {
+        s.todo_editor.toggle_source_find();
+    });
+
+    let s = state.clone();
+    on_key_with("mod+v", pass(), move |_| {
+        let _ = s.todo_editor.try_paste_image_in_source();
+    });
+}
+
 fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     // 搜索框一直有焦点，方向键、回车等必须仍然可用。
     let always = || KeyOptions {
@@ -1562,7 +1535,7 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
             insert_placeholder(&s, s.placeholder_selected.get());
             return;
         }
-        if s.editing.get() || s.todo_form.get() {
+        if s.editing.get() {
             // 多行输入框：Enter 交给它换行，保存用 ⌘↵ / ⌘S。
             return;
         }
@@ -1590,10 +1563,6 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     let s = state.clone();
     let db = store.clone();
     on_key_with("mod+enter", always(), move |_| {
-        if s.todo_form.get() {
-            save_todo_editor(&s);
-            return;
-        }
         if s.edit_clip.get().is_some() {
             save_clip_editor(&s);
             return;
@@ -1729,10 +1698,6 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     });
     let s = state.clone();
     on_key_with("escape", always(), move |_| {
-        if s.todo_form.get() {
-            cancel_todo_editor(&s);
-            return;
-        }
         if s.edit_clip.get().is_some() {
             cancel_clip_editor(&s);
             return;
@@ -1754,9 +1719,7 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     // ⌘S：历史里把选中条目存成片段；片段模式下新建。
     let save_state = state.clone();
     on_key("mod+s", move |_| {
-        if save_state.todo_form.get() {
-            save_todo_editor(&save_state);
-        } else if save_state.edit_clip.get().is_some() {
+        if save_state.edit_clip.get().is_some() {
             save_clip_editor(&save_state);
         } else if save_state.editing.get() {
             save_snippet(&save_state);
@@ -1770,7 +1733,7 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
 
     let cycle = state.clone();
     on_key("shift+tab", move |_| {
-        if cycle.editing.get() || cycle.todo_form.get() || cycle.edit_clip.get().is_some() {
+        if cycle.editing.get() || cycle.edit_clip.get().is_some() {
             return;
         }
         let next = next_source(cycle.source.get());
@@ -1783,15 +1746,13 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     on_key("mod+2", move |_| switch_source(&source_2, Source::Snippets));
     let source_3 = state.clone();
     on_key("mod+3", move |_| switch_source(&source_3, Source::Todos));
-
-    on_key("mod+,", |_| crate::open_settings());
 }
 
 fn switch_source(state: &State, source: Source) {
     if state.source.get() == source {
         return;
     }
-    if state.editing.get() || state.todo_form.get() || state.edit_clip.get().is_some() {
+    if state.editing.get() || state.todo_editor.is_open() || state.edit_clip.get().is_some() {
         return;
     }
     state.actions_open.set(false);
@@ -2510,7 +2471,7 @@ fn copy_todo(state: &State, store: Option<&Store>, rich: bool) {
     let text = todo.title.clone();
     #[cfg(target_os = "macos")]
     if rich {
-        let html = markdown::to_html(&absolute_image_paths(&text)).into_bytes();
+        let html = ::markdown::to_html(&absolute_image_paths(&text)).into_bytes();
         crate::clipboard::write_text_formats(&text, &[("public.html".into(), html)]);
     } else {
         set_clipboard(text.clone());
@@ -2556,7 +2517,7 @@ fn move_todo_selected(state: &State, store: Option<&Store>, up: bool) {
 
 /// 历史/片段里的 `⌘T`：把选中的文本存成待办并切过去。
 fn save_selected_as_todo(state: &State, store: Option<&Store>) {
-    if state.editing.get() || state.todo_form.get() || state.edit_clip.get().is_some() {
+    if state.editing.get() || state.todo_editor.is_open() || state.edit_clip.get().is_some() {
         return;
     }
     state.actions_open.set(false);
@@ -2643,7 +2604,7 @@ fn activate_snippet(state: &State, store: Option<&Store>, paste: bool, plain: bo
         set_clipboard(text.clone());
     } else {
         // 片段按 Markdown 写：粘出富文本，⇧↵ 粘源码。
-        let html = markdown::to_html(&text).into_bytes();
+        let html = ::markdown::to_html(&text).into_bytes();
         crate::clipboard::write_text_formats(&text, &[("public.html".into(), html)]);
     }
     #[cfg(not(target_os = "macos"))]
@@ -3463,16 +3424,31 @@ fn todo_preview(state: State) -> impl IntoElement {
             );
         }
         Some(todo) => {
+            let edit_state = state.clone();
+            let edit_todo = todo.clone();
+            let last_click = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
             root = root
                 .child(
-                    view().flex_1().p_6().child(
-                        scroll().flex_1().child(
-                            view()
-                                .flex_col()
-                                .gap_2()
-                                .children(markdown_blocks(&todo.title)),
+                    view()
+                        .test_id("todo-preview")
+                        .flex_1()
+                        .p_6()
+                        .on_press(move |_event: &PressEvent| {
+                            let now = std::time::Instant::now();
+                            if let Some(prev) = last_click.get() {
+                                if now.duration_since(prev) <= Duration::from_millis(350) {
+                                    last_click.set(None);
+                                    start_todo_editor(&edit_state, Some(edit_todo.clone()));
+                                    return;
+                                }
+                            }
+                            last_click.set(Some(now));
+                        })
+                        .child(
+                            scroll()
+                                .flex_1()
+                                .child(markdown::todo_markdown_preview(todo.title.clone())),
                         ),
-                    ),
                 )
                 .child(todo_information(&todo));
         }
@@ -3528,321 +3504,14 @@ fn snippet_preview(state: State) -> impl IntoElement {
                 .child(
                     scroll().flex_1().child(
                         view()
-                            .flex_col()
-                            .gap_2()
                             .px_6()
                             .py_2()
-                            .children(markdown_blocks(&snippet.content)),
+                            .child(markdown::snippet_markdown_preview(snippet.content.clone())),
                     ),
-                )
-                ;
+                );
         }
     }
     root
-}
-
-/// 列表行标题：正文第一行的纯文本，去掉块级和行内 Markdown 标记后截断。
-fn todo_row_title(body: &str) -> String {
-    let line = body
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    let line = line
-        .strip_prefix("### ")
-        .or_else(|| line.strip_prefix("## "))
-        .or_else(|| line.strip_prefix("# "))
-        .unwrap_or(line);
-    let line = line
-        .strip_prefix("- ")
-        .or_else(|| line.strip_prefix("* "))
-        .or_else(|| line.strip_prefix("+ "))
-        .or_else(|| line.strip_prefix("> "))
-        .unwrap_or(line);
-    let plain = strip_inline(line);
-    let mut chars = plain.trim().chars();
-    let head: String = chars.by_ref().take(80).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
-
-/// 一行 `![alt](path)` 的图片；只认数据目录里的相对路径，不加载远程地址。
-fn markdown_image_path(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("![")?;
-    let close = rest.find("](")?;
-    let path = rest[close + 2..].strip_suffix(')')?.trim();
-    if !path.starts_with("todo-images/") {
-        return None;
-    }
-    crate::history::data_directory().map(|dir| dir.join(path).to_string_lossy().to_string())
-}
-
-/// 把粘贴进来的图片存到数据目录，返回正文里引用的相对路径。
-fn save_todo_image(data: &std::path::Path, file: &nsh_core::element::PastedFile) -> Option<String> {
-    let dir = data.join("todo-images");
-    std::fs::create_dir_all(&dir).ok()?;
-    let ext = match file.mime.as_str() {
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        _ => "png",
-    };
-    let name = format!("{}.{ext}", podnook_core::hash_bytes(&file.data));
-    std::fs::write(dir.join(&name), &file.data).ok()?;
-    Some(format!("todo-images/{name}"))
-}
-
-/// 正文里引用的本地图片（只认 `todo-images/` 下的相对路径）。
-fn todo_image_refs(body: &str) -> Vec<String> {
-    let mut refs = Vec::new();
-    for line in body.lines() {
-        let Some(start) = line.find("](") else {
-            continue;
-        };
-        let rest = &line[start + 2..];
-        let Some(end) = rest.find(')') else {
-            continue;
-        };
-        let path = rest[..end].trim();
-        if path.starts_with("todo-images/") {
-            refs.push(path.to_string());
-        }
-    }
-    refs
-}
-
-/// 富文本复制时把图片的相对路径换成本地绝对路径，粘到别的应用里还能找到文件。
-fn absolute_image_paths(body: &str) -> String {
-    let Some(dir) = crate::history::data_directory() else {
-        return body.to_string();
-    };
-    let base = format!("file://{}", dir.join("todo-images").display()).replace(' ', "%20");
-    body.replace("](todo-images/", &format!("]({base}/"))
-}
-
-/// 删掉不再被正文引用的图片；内容相同的图片共用文件，其他待办还在用时保留。
-fn cleanup_todo_images(store: &Store, old: &str, new: &str) {
-    let Some(dir) = crate::history::data_directory() else {
-        return;
-    };
-    cleanup_todo_images_in(&dir, store, old, new);
-}
-
-fn cleanup_todo_images_in(data: &std::path::Path, store: &Store, old: &str, new: &str) {
-    let mut keep = todo_image_refs(new);
-    keep.extend(
-        store
-            .list_todos()
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|todo| todo_image_refs(&todo.title)),
-    );
-    for path in todo_image_refs(old) {
-        if !keep.contains(&path) {
-            let _ = std::fs::remove_file(data.join(&path));
-        }
-    }
-}
-
-/// 片段预览的 Markdown 渲染：块级结构（标题、列表、代码、引用）用样式区分，
-/// 行内标记去掉符号，占位符的值仍然高亮。
-fn markdown_blocks(content: &str) -> Vec<nsh_core::element::AnyElement> {
-    let mut blocks: Vec<nsh_core::element::AnyElement> = Vec::new();
-    let mut code: Option<String> = None;
-
-    for line in content.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            match code.take() {
-                Some(text) => blocks.push(code_block(text)),
-                None => code = Some(String::new()),
-            }
-            continue;
-        }
-        if let Some(text) = code.as_mut() {
-            text.push_str(line);
-            text.push('\n');
-            continue;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(path) = markdown_image_path(trimmed) {
-            blocks.push(
-                view()
-                    .w_full()
-                    .py_1()
-                    .child(
-                        image(path)
-                            .object_fit(ResizeMode::Contain)
-                            .w_full()
-                            .h(px(240.0)),
-                    )
-                    .into_element(),
-            );
-            continue;
-        }
-        let (size, weight, body) = if let Some(rest) = trimmed.strip_prefix("### ") {
-            (15.0, FontWeight::SEMIBOLD, rest)
-        } else if let Some(rest) = trimmed.strip_prefix("## ") {
-            (17.0, FontWeight::SEMIBOLD, rest)
-        } else if let Some(rest) = trimmed.strip_prefix("# ") {
-            (19.0, FontWeight::BOLD, rest)
-        } else {
-            (14.0, FontWeight::NORMAL, trimmed)
-        };
-
-        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-            let body = trimmed.trim_start_matches(['-', '*', ' ']);
-            blocks.push(
-                view()
-                    .flex_row()
-                    .items_start()
-                    .gap_2()
-                    .child(text("•").text_size(px(14.0)).text_color(theme::muted_fg()))
-                    .child(
-                        view()
-                            .flex_1()
-                            .flex_row()
-                            .flex_wrap()
-                            .children(preview_runs_styled(
-                                &strip_inline(body),
-                                14.0,
-                                FontWeight::NORMAL,
-                            )),
-                    )
-                    .into_element(),
-            );
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("> ") {
-            blocks.push(
-                view()
-                    .pl_3()
-                    .border_l(px(2.0))
-                    .border_l_color(theme::border())
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .children(preview_runs_styled(
-                                &strip_inline(rest),
-                                14.0,
-                                FontWeight::NORMAL,
-                            )),
-                    )
-                    .into_element(),
-            );
-            continue;
-        }
-
-        blocks.push(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .children(preview_runs_styled(&strip_inline(body), size, weight))
-                .into_element(),
-        );
-    }
-
-    if let Some(text) = code {
-        blocks.push(code_block(text));
-    }
-    blocks
-}
-
-fn code_block(code: String) -> nsh_core::element::AnyElement {
-    view()
-        .w_full()
-        .p_3()
-        .rounded(px(8.0))
-        .bg(theme::glass_card())
-        .border_1()
-        .border_color(theme::border())
-        .child(
-            text(code.trim_end().to_string())
-                .text_size(px(12.0))
-                .text_color(theme::fg()),
-        )
-        .into_element()
-}
-
-/// 去掉行内 Markdown 标记：预览里不显示 `**`、反引号和链接语法。
-fn strip_inline(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '*' | '`' | '~' => {}
-            '[' => {
-                let mut label = String::new();
-                for c in chars.by_ref() {
-                    if c == ']' {
-                        break;
-                    }
-                    label.push(c);
-                }
-                out.push_str(&label);
-                // 丢掉后面的 (url)
-                if chars.peek() == Some(&'(') {
-                    for c in chars.by_ref() {
-                        if c == ')' {
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn preview_runs_styled(
-    content: &str,
-    size: f32,
-    weight: FontWeight,
-) -> Vec<nsh_core::element::AnyElement> {
-    let mut runs = Vec::new();
-    for piece in crate::snippet_text::render(content) {
-        match piece {
-            crate::snippet_text::Piece::Value(value) => {
-                runs.push(
-                    text_(value, size, weight)
-                        .text_color(theme::primary())
-                        .into_element(),
-                );
-            }
-            crate::snippet_text::Piece::Text(text) => {
-                let mut body = text.as_str();
-                if body.starts_with(' ') {
-                    runs.push(view().size(px(5.0)).into_element());
-                    body = body.trim_start_matches(' ');
-                }
-                let trailing = body.ends_with(' ');
-                let body = body.trim_end_matches(' ');
-                if !body.is_empty() {
-                    runs.push(text_(body.to_string(), size, weight).into_element());
-                }
-                if trailing {
-                    runs.push(view().size(px(5.0)).into_element());
-                }
-            }
-        }
-    }
-    runs
-}
-
-fn text_(content: String, size: f32, weight: FontWeight) -> nsh_core::element::Text {
-    text(content)
-        .selectable(true)
-        .text_size(px(size))
-        .font_weight(weight)
-        .text_color(theme::fg())
 }
 
 fn preview_body(clip: Clip) -> impl IntoElement {
@@ -4280,31 +3949,33 @@ mod markdown_tests {
     #[test]
     fn todo_rows_use_the_first_plain_line() {
         assert_eq!(
-            super::todo_row_title("# 发布 0.4.0\n- 写 release notes"),
-            "发布 0.4.0"
+            super::todo_row_title("# Release 0.4.0\n- write release notes"),
+            "Release 0.4.0"
         );
-        assert_eq!(super::todo_row_title("\n- **粗体** 待办"), "粗体 待办");
+        assert_eq!(super::todo_row_title("\n- **bold** todo"), "bold todo");
         assert_eq!(super::todo_row_title("  "), "");
     }
 
     #[test]
     fn todo_image_refs_only_match_saved_images() {
         let body = "text\n![a](todo-images/abc.png)\n![b](https://example.com/x.png)";
-        assert_eq!(super::todo_image_refs(body), vec!["todo-images/abc.png"]);
-        assert!(super::markdown_image_path("![a](https://example.com/x.png)").is_none());
+        assert_eq!(
+            super::markdown::todo_image_refs(body),
+            vec!["todo-images/abc.png"]
+        );
+        assert!(super::markdown::resolve_local_image("https://example.com/x.png").is_none());
     }
 
     #[test]
     fn pasted_images_save_under_the_data_directory() {
         let dir = std::env::temp_dir().join(format!("podnook-images-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let file = nsh_core::element::PastedFile::new("shot.png", "image/png", vec![
-            0x89, b'P', b'N', b'G',
-        ]);
-        let path = super::save_todo_image(&dir, &file).expect("image saved");
+        let bytes = vec![0x89, b'P', b'N', b'G'];
+        let path = super::markdown::save_todo_image_bytes(&dir, "image/png", &bytes)
+            .expect("image saved");
         assert!(path.starts_with("todo-images/"));
         assert!(path.ends_with(".png"));
-        assert_eq!(std::fs::read(dir.join(&path)).unwrap(), file.data);
+        assert_eq!(std::fs::read(dir.join(&path)).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4323,7 +3994,7 @@ mod markdown_tests {
             .unwrap();
 
         let old = "![a](todo-images/keep.png)\n![b](todo-images/drop.png)";
-        super::cleanup_todo_images_in(&dir, &store, old, "");
+        super::markdown::cleanup_todo_images_in(&dir, &store, old, "");
 
         assert!(keep.exists());
         assert!(!drop.exists());

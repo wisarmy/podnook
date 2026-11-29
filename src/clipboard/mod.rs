@@ -4,7 +4,7 @@
 
 mod macos;
 
-pub use macos::{image_file_size, write_files, write_text_formats};
+pub use macos::{image_file_size, read_snapshot, write_files, write_text_formats};
 
 use std::sync::{Arc, Once};
 use std::thread;

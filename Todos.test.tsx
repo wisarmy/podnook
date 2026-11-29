@@ -37,7 +37,7 @@ test("adds a to-do and checks it off with Enter", async () => {
   await app.type("id:todo-body", title);
   await app.keyboard.press("mod+s");
   await app.wait(600);
-  if (!app.texts().includes(title)) {
+  if (has(app, "Save", "保存") || !app.texts().includes(title)) {
     console.log("no data directory; skipping the to-do write");
     return;
   }
@@ -50,4 +50,80 @@ test("adds a to-do and checks it off with Enter", async () => {
   await app.keyboard.press("enter");
   await app.wait(600);
   expect(has(app, "Completed at", "完成于")).toBe(false);
+});
+
+test("toggles between rich Markdown and source mode with ⌘/", async () => {
+  const app = await open(".", { width: 980, height: 640, platform: "macos" });
+  await app.wait(300);
+
+  await app.keyboard.press("mod+3");
+  await app.wait(300);
+  await app.keyboard.press("mod+n");
+  await app.waitFor("id:todo-body", { timeout: 5000 });
+
+  expect(app.texts()).toContain("H1");
+  expect(app.texts()).toContain("B");
+  expect(
+    app.texts().some((t) => t.startsWith("Source") || t.startsWith("源码")),
+  ).toBe(true);
+
+  await app.type("id:todo-body", "#### Deep heading");
+  await app.wait(300);
+  // Markdown 输入规则将 `#### ` 即时渲染为标题，正文不含裸 `####`。
+  expect(app.texts()).toContain("Deep heading");
+
+  // ⌘/ 切换到源码模式，底层保持纯 Markdown 源码。
+  await app.keyboard.press("mod+/");
+  await app.wait(400);
+  expect(
+    app.texts().some((t) => t.startsWith("Rich") || t.startsWith("排版")),
+  ).toBe(true);
+  expect(app.texts().some((t) => t.includes("Deep heading"))).toBe(true);
+
+  // 再按 ⌘/ 切回所见即所得排版模式。
+  await app.keyboard.press("mod+/");
+  await app.wait(400);
+  expect(
+    app.texts().some((t) => t.startsWith("Source") || t.startsWith("源码")),
+  ).toBe(true);
+  expect(app.texts()).toContain("Deep heading");
+});
+
+test("guards unsaved changes on Esc and closes link bar first", async () => {
+  const app = await open(".", { width: 980, height: 640, platform: "macos" });
+  await app.wait(300);
+
+  await app.keyboard.press("mod+3");
+  await app.wait(300);
+
+  // 未改动时按 Esc 直接关闭编辑页。
+  await app.keyboard.press("mod+n");
+  await app.waitFor("id:todo-body", { timeout: 5000 });
+  await app.keyboard.press("escape");
+  await app.wait(400);
+  expect(has(app, "Save", "保存")).toBe(false);
+
+  // 有改动时：先关 ⌘K 链接栏，再按 Esc 触发二次确认，再按一次 Esc 才放弃退出。
+  await app.keyboard.press("mod+n");
+  await app.waitFor("id:todo-body", { timeout: 5000 });
+  await app.type("id:todo-body", "Draft note");
+  await app.wait(200);
+
+  await app.keyboard.press("mod+k");
+  await app.wait(300);
+  expect(has(app, "Apply", "应用")).toBe(true);
+
+  await app.keyboard.press("escape");
+  await app.wait(300);
+  expect(has(app, "Apply", "应用")).toBe(false);
+  expect(has(app, "Save", "保存")).toBe(true);
+
+  await app.keyboard.press("escape");
+  await app.wait(300);
+  expect(has(app, "Discard", "放弃")).toBe(true);
+
+  await app.keyboard.press("escape");
+  await app.wait(400);
+  expect(has(app, "Discard", "放弃")).toBe(false);
+  expect(has(app, "Save", "保存")).toBe(false);
 });
