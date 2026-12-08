@@ -1,9 +1,9 @@
 # Podnook
 
-> A pod for everything you keep. All your clips, snippets and to-dos, sealed within.
-> 把每件你在乎的事，都收进一只豆荚——每段复制、每句常用、每件待办，都封在里面。
+> A pod for everything you keep. All your clips and snippets, sealed within.
+> 把每件你在乎的事，都收进一只豆荚——每段复制、每句常用，都封在里面。
 
-A local-first, open-source **clipboard history, snippet and to-do app** for macOS. Everything you copy stays on your Mac: summon it with one hotkey, search, pin, and paste it back into any app; save the text you reuse as snippets; keep a quick to-do list beside them. Nothing is uploaded.
+A local-first, open-source **clipboard history and snippet app** for macOS. Everything you copy stays on your Mac: summon it with one hotkey, search, pin, and paste it back into any app; save the text you reuse as Markdown snippets. Nothing is uploaded.
 
 Product context and decisions live in [`CONTEXT.md`](CONTEXT.md); architecture decisions in [`docs/adr/`](docs/adr/).
 
@@ -23,16 +23,15 @@ Menu-bar app without a Dock icon; a global
 ⌘⇧V hotkey opens a frameless panel (it covers other apps' full-screen spaces;
 closes on blur or Esc); background clipboard capture (text / image / files /
 links), de-duplication, privacy-marker filtering, SQLite persistence; search,
-type filters, preview and metadata, pin, delete, a **snippet library** that
-keeps reusable text beside the history (⌘S saves a clip, ⌘N creates one, ⌘D
-duplicates, ⇧⌘P pins), and a **to-do list** (⌘3, ⌘N opens a Markdown editor,
-Enter checks items off, ⌥↑/↓ reorders, ⌘T saves the selected clip or snippet as
-a to-do; images pasted into the editor stay with the note);
-in the history and snippets, Return pastes into the app you came from (⌘↵ only
-copies). The settings window (⌘, or the menu-bar menu) has
-hotkey recording, retention, auto-paste, launch at login, ignored apps, history
-clearing, permission status and the interface language. `make install` packages,
-signs with a fixed identity and installs into `/Applications`.
+type filters, preview and metadata, pin, delete, and a **snippet library** that
+keeps reusable Markdown text beside the history (⌘S saves a clip, ⌘N creates one
+in a rich Markdown editor with ⌘/ source mode and local image pasting, ⌘D
+duplicates, ⇧⌘P pins);
+Return pastes into the app you came from (⌘↵ only copies). The settings window
+(⌘, or the menu-bar menu) has hotkey recording, retention, auto-paste, launch
+at login, ignored apps, history clearing, permission status and the interface
+language. `make install` packages, signs with a fixed identity and installs into
+`/Applications`.
 
 The interface ships in English and Simplified Chinese; it follows the macOS
 language and can be switched in Settings.
@@ -135,8 +134,9 @@ bundle id changes, or you switch machines (`tccutil reset Accessibility com.podn
 ## Data and permissions
 
 - Data directory: `~/Library/Application Support/com.podnook.app/`
-  - `history.db`: clipboard history
-  - `images/<hash>.png`: cached images
+  - `history.db`: clipboard history and snippets
+  - `images/<hash>.png`: cached clipboard images
+  - `snippet-images/<hash>.*`: local images pasted into snippets
 - By default only the system Passwords app is ignored. Add other sources in
   Settings with “Choose app…” (running apps) or by bundle id; metadata shows
   copy count and text size.
@@ -151,19 +151,17 @@ bundle id changes, or you switch machines (`tccutil reset Accessibility com.podn
 - Shortcuts (aligned with Raycast): `↵` paste, `⌘↵` copy only, `⌘K` actions,
   `⌘E` edit, `⇧⌘P` pin, `⌥⇧⌘S` save as file, `⌘P` cycle type filter, `⌃X`
   delete, `⇧⌘X` delete recent…, `⌃⇧X` clear all, `⌘O` open link/file, `⇧⌘O`
-  reveal in Finder, `⌘,` settings, `Esc` close. `⇧Tab`, `⌘1`, `⌘2` and `⌘3`
-  switch between the history, the snippets and the to-dos (or click the source
-  button in the bottom-left corner to cycle). In the history `⌘S` saves the
-  selected clip as a snippet; in the snippets `⌘N` creates one, `⌘D`
-  duplicates it and `⇧⌘P` pins it; in the to-dos `↵` checks an item off, `⌘↵`
-  copies it, `⌘N` opens the Markdown editor, and `⌥↑`/`⌥↓` moves it. `⌘T` saves the
-  selected clip or snippet as a to-do. To-do bodies are Markdown as well:
-  headings, lists and images pasted into the editor, with the first line as the
-  list title. Snippets understand `{date}`, `{time}`, `{datetime}` and `{weekday}`, or a
-  custom `{date format="yyyy-MM-dd"}`; typing `{` in the editor opens the
-  placeholder menu. Snippets are Markdown: `↵` pastes them as rich text and
-  `⇧↵` pastes the source. Editing a clip, a snippet or a to-do happens in the panel, with
-  `⌘S` or `⌘↵` to save and `Esc` to cancel. The hotkey always reopens the
+  reveal in Finder, `⌘,` settings, `Esc` close. `⇧Tab`, `⌘1` and `⌘2` switch
+  between Clipboard History and Snippets (or click the source button in the
+  bottom-left corner). In Clipboard History `⌘S` saves the selected clip as a
+  snippet; in Snippets `⌘N` creates one, `⌘D` duplicates it and `⇧⌘P` pins it.
+  Snippets use a WYSIWYG Markdown editor with `⌘/` to toggle source mode, `⌘K`
+  for links, `⌘F` to find in source, local image pasting, and unsaved-change
+  confirmation on `Esc`. Snippets also understand `{date}`, `{time}`,
+  `{datetime}` and `{weekday}`, or a custom `{date format="yyyy-MM-dd"}`; typing
+  `{` opens the placeholder menu. `↵` pastes a snippet as rich text and `⇧↵`
+  pastes the Markdown source. Editing a clip or a snippet happens in the panel,
+  with `⌘S` or `⌘↵` to save and `Esc` to cancel. The hotkey always reopens the
   clipboard history. `⌫` only edits the search field.
 - Saving writes to `~/Downloads` by default; the path is editable in the actions
   panel. Text and links save as `.txt`, images as `.png`, file items copy the
@@ -183,7 +181,7 @@ See [`LICENSE`](LICENSE).
 
 # 中文
 
-本地优先、开源的 macOS **剪贴板历史、片段与待办**。复制过的一切留在本机，一个快捷键召回、搜索、粘回，绝不上传；常用的文本存成片段，要做的事记成待办。
+本地优先、开源的 macOS **剪贴板历史与片段库**。复制过的一切留在本机，一个快捷键召回、搜索、粘回，绝不上传；常用的文本存成 Markdown 片段。
 
 界面跟随系统语言，可在设置 →「语言」里切换。
 
@@ -213,24 +211,21 @@ make install   # 打包 → 用固定身份重签 → 校验 → 安装到 /Appl
 
 ## 数据与权限
 
-- 数据目录：`~/Library/Application Support/com.podnook.app/`（`history.db` 与 `images/`）。
+- 数据目录：`~/Library/Application Support/com.podnook.app/`（`history.db`、`images/` 与 `snippet-images/`）。
 - 默认只忽略系统「密码」App；其它来源可在设置里点「选择 App…」添加，或手动填 bundle id。
 - 条目会保留来源提供的格式：粘贴时写回捕获到的 HTML/RTF，富文本与 Markdown 预览的样式不会丢；
   `⇧↵` 按纯文本粘贴，也可以在设置里把纯文本设为默认。
 - 辅助功能权限仅用于「粘回」（模拟 ⌘V）；未授权时自动降级为「仅复制」。
 - 应用无 Dock 图标，常驻菜单栏；默认热键 **⌘⇧V**（可在设置里录制修改）。
 
-历史与片段里的快捷键：`↵` 粘贴、`⌘↵` 仅复制、`⌘K` 操作面板、`⌘E` 编辑内容、`⇧⌘P` 固定、
+快捷键：`↵` 粘贴、`⌘↵` 仅复制、`⌘K` 操作面板、`⌘E` 编辑内容、`⇧⌘P` 固定、
 `⌥⇧⌘S` 保存为文件、`⌘P` 切换类型筛选、`⌃X` 删除、`⇧⌘X` 删除最近…、
 `⌃⇧X` 清空全部、`⌘O` 打开链接/文件、`⇧⌘O` 在 Finder 中显示、`⌘,` 设置、`Esc` 收起。
-`⇧Tab`、`⌘1`、`⌘2`、`⌘3` 都能切换历史、片段与待办，也可以点左下角的来源按钮循环切换；历史里 `⌘S` 把选中条目存成片段，片段里 `⌘N` 新建、`⌘D` 复制一份、`⇧⌘P` 置顶，待办里 `↵` 勾选、`⌘↵` 复制、`⌘N` 新建并编辑、`⌥↑`/`⌥↓` 调整顺序，`⌘T` 把选中的条目存为待办。
-片段支持 `{date}`、`{time}`、`{datetime}`、`{weekday}`，以及自定义格式
-`{date format="yyyy-MM-dd"}`；在正文里输入 `{` 会弹出占位符菜单。片段按 Markdown 写，
-`↵` 粘成富文本，`⇧↵` 粘源码。待办正文同样按 Markdown 写，可以直接粘贴图片，列表显示第一行。
-编辑条目、片段或待办都在面板内
-完成，`⌘S` / `⌘↵` 保存、`Esc` 取消。呼出热键总是回到历史。
+`⇧Tab`、`⌘1`、`⌘2` 都能在剪贴板历史与片段之间切换，也可以点左下角的来源按钮切换；历史里 `⌘S` 把选中条目存成片段，片段里 `⌘N` 新建、`⌘D` 复制一份、`⇧⌘P` 置顶。
+片段内置所见即所得 Markdown 编辑器，支持 `⌘/` 切换源码模式、`⌘K` 插入链接、`⌘F` 源码查找、直接粘贴本地图片以及 Esc 未保存改动确认；支持 `{date}`、`{time}`、`{datetime}`、`{weekday}` 与自定义格式 `{date format="yyyy-MM-dd"}`，输入 `{` 弹出占位符菜单。`↵` 粘成富文本，`⇧↵` 粘源码。
+编辑条目或片段都在面板内完成，`⌘S` / `⌘↵` 保存、`Esc` 取消。呼出热键总是回到剪贴板历史。
 
-片段与待办都存成本机数据，搜索后回车粘贴；不监听全局键盘，也不新增权限。
+片段存成本机数据，搜索后回车粘贴；不监听全局键盘，也不新增权限。
 
 ## 开发
 

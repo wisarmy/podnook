@@ -9,9 +9,8 @@ tray:
   quit: "Quit"
 
 source:
-  history: "History"
+  history: "Clipboard History"
   snippets: "Snippets"
-  todos: "Todos"
 
 kind:
   text: "Text"
@@ -26,15 +25,11 @@ group:
   pinned: "Pinned"
   today: "Today"
   earlier: "Earlier"
-  todo_open: "To do"
-  todo_done: "Done"
 
 panel:
   search: "Search clipboard history…"
   search_snippets: "Search snippets…"
-  search_todos: "Search to-dos…"
   empty_snippets: "No snippets yet. Press ⌘N to create one."
-  empty_todos: "No to-dos yet. Press ⌘N to add one."
   actions: "Actions"
   empty: "Copy something and it will show up here."
   no_actions: "No matching actions"
@@ -52,7 +47,6 @@ editor:
 
 action:
   paste: "Paste"
-  copy_rich: "Copy as Rich Text"
   copy: "Copy"
   paste_plain: "Paste as Plain Text"
   edit: "Edit content"
@@ -71,13 +65,6 @@ action:
   duplicate_snippet: "Duplicate Snippet"
   save_snippet: "Save as snippet…"
   new_snippet: "New snippet…"
-  toggle_todo: "Mark as Done"
-  untoggle_todo: "Mark as Not Done"
-  new_todo: "New To-do"
-  delete_completed: "Delete Completed"
-  clear_todos: "Clear All To-dos…"
-  clear_todos_confirm: "Confirm clearing all to-dos"
-  save_todo: "Save as To-do"
 
 range:
   m5: "5 minutes"
@@ -95,7 +82,6 @@ flash:
   deleted: "Deleted"
   deleted_recent: "Deleted %{count} items from the last %{range} (pinned kept)"
   cleared: "Cleared %{count} items"
-  cleared_todos: "Cleared %{count} to-dos"
   saved_to: "Saved to %{path}"
   save_failed: "Could not save. Check the path and try again."
   cannot_open: "This item cannot be opened"
@@ -115,8 +101,6 @@ meta:
   path: "Path"
   size: "Size"
   copied_at: "Copied at"
-  created_at: "Created at"
-  completed_at: "Completed at"
   unknown: "Unknown"
 
 preview:
@@ -213,15 +197,9 @@ snippet:
   datetime: "Date & Time"
   weekday: "Weekday"
   custom_format: "Custom Format"
-  hint: "Markdown supported; type { to insert a date or time placeholder"
-  empty: "The snippet cannot be empty"
-  failed: "Could not save the snippet"
-
-todo:
-  title: "To-do"
-  hint: "⌘S / ⌘↵ to save · ⌘/ source · ⌘K link"
+  hint: "⌘S / ⌘↵ to save · ⌘/ source · ⌘K link · { placeholder"
   source_hint: "⌘S / ⌘↵ to save · ⌘/ rich · ⌘F find"
-  placeholder: "Write a to-do in Markdown…"
+  placeholder: "Write a snippet in Markdown… (type { for placeholders)"
   source: "Source"
   rich: "Rich"
   discard_prompt: "Unsaved changes — press Esc again to discard"
@@ -249,7 +227,5 @@ todo:
   tb_table: "Table"
   tb_rule: "Divider"
   tb_link: "Link"
-  empty: "The to-do cannot be empty"
-  failed: "Could not save the to-do"
-  lines: "%{count} lines"
-  only_text: "Only text can become a to-do"
+  empty: "The snippet cannot be empty"
+  failed: "Could not save the snippet"

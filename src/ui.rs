@@ -21,7 +21,7 @@ use nsh_core::{
 };
 use podnook_core::db::Store;
 use podnook_core::{
-    hash_text, now_secs, preview_for_text, Clip, ClipKind, Snippet, Todo, SETTING_AUTO_PASTE,
+    hash_text, now_secs, preview_for_text, Clip, ClipKind, Snippet, SETTING_AUTO_PASTE,
     SETTING_PLAIN_PASTE,
 };
 
@@ -30,9 +30,7 @@ use crate::theme;
 mod markdown;
 mod settings;
 pub use settings::settings;
-use self::markdown::{
-    TodoEditorState, absolute_image_paths, cleanup_todo_images, todo_row_title,
-};
+use self::markdown::{SnippetEditorState, absolute_image_paths, cleanup_snippet_images};
 
 thread_local! {
     /// 搜索框的 ref：面板每次呼出时把键盘焦点放进去。
@@ -90,10 +88,7 @@ pub fn prepare_for_show() {
     // ⌘⇧V 的语义是打开剪贴板历史：除非正在编辑片段，否则每次都回到历史。
     STATE.with(|slot| {
         if let Some(state) = slot.borrow().as_ref() {
-            if !state.editing.get()
-                && !state.todo_editor.is_open()
-                && state.source.get() != Source::History
-            {
+            if !state.snippet_editor.is_open() && state.source.get() != Source::History {
                 switch_source(state, Source::History);
             }
         }
@@ -121,17 +116,10 @@ pub fn prepare_for_show() {
 struct State {
     clips: Signal<Vec<Clip>>,
     snippets: Signal<Vec<Snippet>>,
-    todos: Signal<Vec<Todo>>,
     source: Signal<Source>,
-    editing: Signal<bool>,
     edit_clip: Signal<Option<i64>>,
-    edit_id: Signal<Option<i64>>,
-    edit_name: Signal<String>,
     edit_content: Signal<String>,
-    edit_keyword: Signal<String>,
-    placeholder_menu: Signal<bool>,
-    placeholder_selected: Signal<usize>,
-    todo_editor: TodoEditorState,
+    snippet_editor: SnippetEditorState,
     query: Signal<String>,
     filter: Signal<Option<ClipKind>>,
     selected: Signal<Option<i64>>,
@@ -153,7 +141,6 @@ enum Row {
     Section(String),
     Clip(Clip),
     Snippet(Snippet),
-    Todo(Todo),
 }
 
 /// 面板当前浏览的来源。
@@ -161,11 +148,10 @@ enum Row {
 enum Source {
     History,
     Snippets,
-    Todos,
 }
 
 /// 来源的切换顺序：以后加新来源就加在这里。
-const SOURCES: &[Source] = &[Source::History, Source::Snippets, Source::Todos];
+const SOURCES: &[Source] = &[Source::History, Source::Snippets];
 
 fn next_source(current: Source) -> Source {
     let index = SOURCES
@@ -204,12 +190,6 @@ enum ActionKind {
     PinSnippet,
     DuplicateSnippet,
     PastePlain,
-    ToggleTodo,
-    NewTodo,
-    DeleteCompleted,
-    ClearTodos,
-    SaveTodoFromSelection,
-    CopyTodoRich,
 }
 
 #[derive(Clone)]
@@ -235,7 +215,6 @@ fn delete_ranges() -> Vec<(i64, String)> {
 pub fn shell() -> impl IntoElement {
     let clips = signal(Vec::<Clip>::new());
     let snippets = signal(Vec::<Snippet>::new());
-    let todos = signal(Vec::<Todo>::new());
     let source = signal(Source::History);
     let query = signal(String::new());
     let filter = signal(None::<ClipKind>);
@@ -245,7 +224,6 @@ pub fn shell() -> impl IntoElement {
         build_rows(
             &clips.get(),
             &snippets.get(),
-            &todos.get(),
             source.get(),
             &query.get(),
             filter.get(),
@@ -258,17 +236,10 @@ pub fn shell() -> impl IntoElement {
     let state = State {
         clips,
         snippets,
-        todos,
         source,
-        editing: signal(false),
         edit_clip: signal(None::<i64>),
-        edit_id: signal(None::<i64>),
-        edit_name: signal(String::new()),
         edit_content: signal(String::new()),
-        edit_keyword: signal(String::new()),
-        placeholder_menu: signal(false),
-        placeholder_selected: signal(0usize),
-        todo_editor: TodoEditorState::new(),
+        snippet_editor: SnippetEditorState::new(),
         query,
         filter,
         selected,
@@ -345,10 +316,11 @@ pub fn shell() -> impl IntoElement {
     let key_state = state.clone();
     let key_store = store.clone();
     effect(move || {
-        // 打开待办编辑器时卸载列表快捷键，把方向键与 Markdown 快捷键完整交还给编辑器。
-        if key_state.todo_editor.is_open() {
-            let _ = key_state.todo_editor.focus_gen.get();
-            bind_todo_editor_keys(&key_state);
+        // 打开片段编辑器时卸载列表快捷键，把方向键与 Markdown 快捷键完整交还给编辑器。
+        if key_state.snippet_editor.is_open() {
+            let _ = key_state.snippet_editor.focus_gen.get();
+            let _ = key_state.snippet_editor.placeholder_menu.get();
+            bind_snippet_editor_keys(&key_state);
         } else {
             bind_keys(&key_state, key_store.clone());
         }
@@ -370,11 +342,8 @@ fn shell_view(state: State) -> impl IntoElement {
         .text_color(theme::fg())
         .rounded(px(14.0))
         .overflow_hidden();
-    if state.editing.get() {
-        return root.child(snippet_form(state.clone()));
-    }
-    if state.todo_editor.is_open() {
-        return root.child(todo_form_view(state.clone()));
+    if state.snippet_editor.is_open() {
+        return root.child(snippet_form_view(state.clone()));
     }
     if state.edit_clip.get().is_some() {
         return root.child(clip_form(state.clone()));
@@ -391,250 +360,25 @@ fn shell_view(state: State) -> impl IntoElement {
         .child(actions_overlay(state.clone()))
 }
 
-/// 片段编辑态：整块替换列表，和 Raycast 的 Update Snippet 一样。
-fn snippet_form(state: State) -> impl IntoElement {
-    let name = state.edit_name;
-    let content = state.edit_content;
-    let keyword = state.edit_keyword;
-    let menu = state.placeholder_menu;
-    let selected = state.placeholder_selected;
-    let cancel_state = state.clone();
-    let back_state = state.clone();
-    let save_state = state.clone();
-    view()
-        .flex_1()
-        .flex_col()
-        .p_6()
-        .gap_4()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    view()
-                        .on_press(move |_event: &PressEvent| cancel_snippet_editor(&back_state))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(7.0))
-                        .bg(theme::card())
-                        .border_1()
-                        .border_color(theme::border())
-                        .cursor_pointer()
-                        .child(
-                            text("←")
-                                .text_size(px(13.0))
-                                .text_color(theme::fg()),
-                        ),
-                )
-                .child(
-                    text(t!("snippet.title"))
-                        .text_size(px(11.0))
-                        .text_color(theme::muted_fg()),
-                ),
-        )
-        .child(
-            view()
-                .flex_col()
-                .gap_2()
-                .child(
-                    text(t!("snippet.name"))
-                        .text_size(px(11.0))
-                        .text_color(theme::muted_fg()),
-                )
-                .child(
-                    input()
-                        .test_id("snippet-name")
-                        .value(name)
-                        .auto_correct(false)
-                        .on_change(move |value: &str| name.set(value.to_string()))
-                        .placeholder(t!("snippet.name"))
-                        .text_size(px(13.0))
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.0))
-                        .bg(theme::glass_card())
-                        .border_1()
-                        .border_color(theme::border())
-                        .auto_focus(true),
-                ),
-        )
-        .child(
-            view()
-                .flex_1()
-                .flex_col()
-                .gap_2()
-                .child(
-                    text(t!("snippet.body"))
-                        .text_size(px(11.0))
-                        .text_color(theme::muted_fg()),
-                )
-                .child(
-                    view()
-                        .relative()
-                        .flex_1()
-                        .flex_col()
-                        .rounded(px(8.0))
-                        .bg(theme::glass_card())
-                        .border_1()
-                        .border_color(theme::border())
-                        .p_3()
-                        .child(
-                            input()
-                                .test_id("snippet-body")
-                                .multiline(true)
-                                .flex_1()
-                                .value(content)
-                                .auto_correct(false)
-                                .on_change(move |value: &str| {
-                                    content.set(value.to_string());
-                                    if value.ends_with('{') {
-                                        selected.set(0);
-                                        menu.set(true);
-                                    } else if menu.get() && placeholder_query(value).is_some() {
-                                        selected.set(0);
-                                    } else {
-                                        menu.set(false);
-                                    }
-                                })
-                                .text_size(px(13.0))
-                                .text_color(theme::fg()),
-                        ),
-                )
-                .child(placeholder_menu(state.clone())),
-        )
-        .child(
-            view()
-                .flex_col()
-                .gap_2()
-                .child(
-                    text(t!("snippet.keyword"))
-                        .text_size(px(11.0))
-                        .text_color(theme::muted_fg()),
-                )
-                .child(
-                    input()
-                        .test_id("snippet-keyword")
-                        .value(keyword)
-                        .auto_correct(false)
-                        .on_change(move |value: &str| keyword.set(value.to_string()))
-                        .placeholder(t!("snippet.keyword_placeholder"))
-                        .text_size(px(13.0))
-                        .px_3()
-                        .py_2()
-                        .rounded(px(8.0))
-                        .bg(theme::glass_card())
-                        .border_1()
-                        .border_color(theme::border()),
-                ),
-        )
-        .child(
-            text(t!("snippet.hint"))
-                .text_size(px(11.0))
-                .text_color(theme::muted_fg()),
-        )
-        .child(
-            view()
-                .flex_row()
-                .justify_end()
-                .gap_2()
-                .child(editor_button(t!("editor.cancel"), false, move || {
-                    cancel_snippet_editor(&cancel_state)
-                }))
-                .child(editor_button(t!("snippet.save"), true, move || {
-                    save_snippet(&save_state)
-                })),
-        )
-}
-
-/// 待办编辑态：所见即所得 Markdown 编辑器，支持 `⌘/` 切换源码。
-fn todo_form_view(state: State) -> impl IntoElement {
+/// 片段编辑态：所见即所得 Markdown 编辑器，支持 `⌘/` 切换源码与 `{` 占位符。
+fn snippet_form_view(state: State) -> impl IntoElement {
     let back_state = state.clone();
     let discard_state = state.clone();
     let save_state = state.clone();
-    markdown::todo_editor_view(
-        state.todo_editor.clone(),
-        move || request_cancel_todo_editor(&back_state),
-        move || force_discard_todo_editor(&discard_state),
-        move || save_todo_editor(&save_state),
+    markdown::snippet_editor_view(
+        state.snippet_editor.clone(),
+        move || request_cancel_snippet_editor(&back_state),
+        move || force_discard_snippet_editor(&discard_state),
+        move || save_snippet_editor(&save_state),
     )
 }
 
-fn start_todo_editor(state: &State, todo: Option<Todo>) {
-    let id = todo.as_ref().map(|todo| todo.id);
-    let body = todo.map(|todo| todo.title).unwrap_or_default();
-    state.editing.set(false);
-    state.placeholder_menu.set(false);
-    state.actions_open.set(false);
-    state.todo_editor.open_with(id, body);
-}
-
-fn request_cancel_todo_editor(state: &State) {
-    if state.todo_editor.handle_escape_or_back() {
-        force_discard_todo_editor(state);
-    }
-}
-
-fn force_discard_todo_editor(state: &State) {
-    if let Some(store) = crate::history::init() {
-        let original = state.todo_editor.initial_markdown.get();
-        let current = state.todo_editor.current_markdown();
-        cleanup_todo_images(store.as_ref(), &current, &original);
-    }
-    state.todo_editor.close();
-    let search = state.search;
-    set_timeout(Duration::from_millis(10), move || search.focus());
-}
-
-fn save_todo_editor(state: &State) {
-    let Some(store) = crate::history::init() else {
-        return;
-    };
-    let body = state.todo_editor.current_markdown();
-    if body.trim().is_empty() {
-        flash(state, t!("todo.empty"));
-        return;
-    }
-    let id = state.todo_editor.todo_id.get();
-    let previous = id
-        .and_then(|id| {
-            store
-                .list_todos()
-                .ok()?
-                .into_iter()
-                .find(|todo| todo.id == id)
-        })
-        .map(|todo| todo.title);
-    let result = match id {
-        Some(id) => store.rename_todo(id, body.trim()),
-        None => store.create_todo(body.trim(), now_secs()).map(|_| ()),
-    };
-    match result {
-        Ok(()) => {
-            if let Some(previous) = previous {
-                cleanup_todo_images(store.as_ref(), &previous, &body);
-            }
-            state.todo_editor.close();
-            crate::history::bump();
-            reload(state, store.as_ref());
-            let search = state.search;
-            set_timeout(Duration::from_millis(10), move || search.focus());
-        }
-        Err(e) => {
-            log::error!("save todo: {e}");
-            flash(state, t!("todo.failed"));
-        }
-    }
-}
-
-/// 进入剪贴板条目的编辑态：正文复用 `edit_content`，行为与片段编辑一致。
+/// 进入剪贴板条目的编辑态：正文使用 `edit_content`。
 fn start_clip_editor(state: &State, clip: Clip) {
-    state.editing.set(false);
-    state.placeholder_menu.set(false);
+    state.snippet_editor.close();
     state.edit_clip.set(Some(clip.id));
     state.edit_content
         .set(clip.content.clone().unwrap_or_default());
-    state.editing.set(false);
     state.actions_open.set(false);
 }
 
@@ -742,58 +486,71 @@ fn clip_form(state: State) -> impl IntoElement {
 
 /// 进入片段编辑态：`existing` 为 `Some` 时编辑它，`content` 为预填正文。
 fn start_snippet_editor(state: &State, existing: Option<Snippet>, content: Option<String>) {
-    state.edit_id.set(existing.as_ref().map(|snippet| snippet.id));
-    state.edit_name.set(
-        existing
-            .as_ref()
-            .map(|snippet| snippet.name.clone())
-            .unwrap_or_default(),
-    );
-    state.edit_content.set(
-        content
-            .or_else(|| existing.as_ref().map(|snippet| snippet.content.clone()))
-            .unwrap_or_default(),
-    );
-    state.edit_keyword.set(
-        existing
-            .as_ref()
-            .map(|snippet| snippet.keyword.clone())
-            .unwrap_or_default(),
-    );
+    state.edit_clip.set(None);
     state.actions_open.set(false);
-    state.editing.set(true);
+    state.snippet_editor.open_with(existing, content);
 }
 
-fn cancel_snippet_editor(state: &State) {
-    state.editing.set(false);
+fn request_cancel_snippet_editor(state: &State) {
+    if state.snippet_editor.handle_escape_or_back() {
+        force_discard_snippet_editor(state);
+    }
 }
 
-fn save_snippet(state: &State) {
+fn force_discard_snippet_editor(state: &State) {
+    if let Some(store) = crate::history::init() {
+        let original = state.snippet_editor.initial_markdown.get();
+        let current = state.snippet_editor.current_markdown();
+        cleanup_snippet_images(store.as_ref(), &current, &original);
+    }
+    state.snippet_editor.close();
+    let search = state.search;
+    set_timeout(Duration::from_millis(10), move || search.focus());
+}
+
+fn save_snippet_editor(state: &State) {
     let Some(store) = crate::history::init() else {
         return;
     };
-    let body = state.edit_content.get();
+    let body = state.snippet_editor.current_markdown();
     if body.trim().is_empty() {
         flash(state, t!("snippet.empty"));
         return;
     }
-    let name = state.edit_name.get();
+    let name = state.snippet_editor.name.get();
     let name = if name.trim().is_empty() {
         preview_for_text(&body)
     } else {
         name.trim().to_string()
     };
-    let keyword = state.edit_keyword.get();
+    let keyword = state.snippet_editor.keyword.get();
+    let id = state.snippet_editor.snippet_id.get();
+    let previous = id
+        .and_then(|id| {
+            store
+                .list_snippets()
+                .ok()?
+                .into_iter()
+                .find(|snippet| snippet.id == id)
+        })
+        .map(|snippet| snippet.content);
     let now = now_secs();
-    let result = match state.edit_id.get() {
-        Some(id) => store.update_snippet(id, &name, &body, &keyword, now),
-        None => store.create_snippet(&name, &body, &keyword, now).map(|_| ()),
+    let result = match id {
+        Some(id) => store.update_snippet(id, &name, body.trim(), &keyword, now),
+        None => store
+            .create_snippet(&name, body.trim(), &keyword, now)
+            .map(|_| ()),
     };
     match result {
         Ok(()) => {
-            state.editing.set(false);
+            if let Some(previous) = previous {
+                cleanup_snippet_images(store.as_ref(), &previous, &body);
+            }
+            state.snippet_editor.close();
             crate::history::bump();
             reload(state, store.as_ref());
+            let search = state.search;
+            set_timeout(Duration::from_millis(10), move || search.focus());
         }
         Err(e) => {
             log::error!("save snippet: {e}");
@@ -1163,10 +920,6 @@ fn reload(state: &State, store: &Store) {
         Ok(snippets) => state.snippets.set(snippets),
         Err(e) => log::error!("list snippets: {e}"),
     }
-    match store.list_todos() {
-        Ok(todos) => state.todos.set(todos),
-        Err(e) => log::error!("list todos: {e}"),
-    }
 }
 
 fn selected_clip(state: &State) -> Option<Clip> {
@@ -1183,17 +936,11 @@ fn selected_snippet(state: &State) -> Option<Snippet> {
         .find(|snippet| snippet.id == id)
 }
 
-fn selected_todo(state: &State) -> Option<Todo> {
-    let id = state.selected.get()?;
-    state.todos.get().into_iter().find(|todo| todo.id == id)
-}
-
 fn visible_ids(rows: &[Row]) -> Vec<i64> {
     rows.iter()
         .filter_map(|row| match row {
             Row::Clip(clip) => Some(clip.id),
             Row::Snippet(snippet) => Some(snippet.id),
-            Row::Todo(todo) => Some(todo.id),
             Row::Section(_) => None,
         })
         .collect()
@@ -1212,7 +959,6 @@ fn default_selection(rows: &[Row]) -> Option<i64> {
                 clip.id
             }
             Row::Snippet(snippet) => snippet.id,
-            Row::Todo(todo) => todo.id,
             Row::Section(_) => continue,
         };
         first.get_or_insert(id);
@@ -1223,31 +969,11 @@ fn default_selection(rows: &[Row]) -> Option<i64> {
 fn build_rows(
     clips: &[Clip],
     snippets: &[Snippet],
-    todos: &[Todo],
     source: Source,
     query: &str,
     filter: Option<ClipKind>,
 ) -> Vec<Row> {
     let q = query.trim().to_lowercase();
-    if source == Source::Todos {
-        let matched: Vec<Todo> = todos
-            .iter()
-            .filter(|todo| q.is_empty() || todo.title.to_lowercase().contains(&q))
-            .cloned()
-            .collect();
-        let (open, done): (Vec<Todo>, Vec<Todo>) =
-            matched.into_iter().partition(|todo| !todo.done);
-        let mut rows = Vec::new();
-        if !open.is_empty() {
-            rows.push(Row::Section(t!("group.todo_open")));
-            rows.extend(open.into_iter().map(Row::Todo));
-        }
-        if !done.is_empty() {
-            rows.push(Row::Section(t!("group.todo_done")));
-            rows.extend(done.into_iter().map(Row::Todo));
-        }
-        return rows;
-    }
     if source == Source::Snippets {
         let matched: Vec<Snippet> = snippets
             .iter()
@@ -1441,9 +1167,9 @@ fn uses_24_hour_clock() -> bool {
 
 // ---------------------------------------------------------------- 交互
 
-/// 待办编辑页打开时的专属快捷键：仅截获保存、退出、模式切换、链接与查找，
+/// 片段编辑页打开时的专属快捷键：仅截获保存、退出、模式切换、链接、查找与占位符选择，
 /// 其余按键（方向键、Tab/⇧Tab、⌘B/⌘I/⌘E/⌘Z 等）完整留给编辑器。
-fn bind_todo_editor_keys(state: &State) {
+fn bind_snippet_editor_keys(state: &State) {
     let always = || KeyOptions {
         when: When::Always,
         ..KeyOptions::default()
@@ -1455,33 +1181,54 @@ fn bind_todo_editor_keys(state: &State) {
     };
 
     let s = state.clone();
-    on_key_with("mod+s", always(), move |_| save_todo_editor(&s));
+    on_key_with("mod+s", always(), move |_| save_snippet_editor(&s));
 
     let s = state.clone();
-    on_key_with("mod+enter", always(), move |_| save_todo_editor(&s));
+    on_key_with("mod+enter", always(), move |_| {
+        if s.snippet_editor.placeholder_menu.get() {
+            s.snippet_editor.insert_selected_placeholder(None);
+            return;
+        }
+        save_snippet_editor(&s);
+    });
 
     let s = state.clone();
-    on_key_with("escape", always(), move |_| request_cancel_todo_editor(&s));
+    on_key_with("escape", always(), move |_| request_cancel_snippet_editor(&s));
 
     let s = state.clone();
     on_key_with("mod+/", always(), move |_| {
-        s.todo_editor.toggle_source_mode();
+        s.snippet_editor.toggle_source_mode();
     });
 
     let s = state.clone();
     on_key_with("mod+k", always(), move |_| {
-        s.todo_editor.open_link_bar();
+        s.snippet_editor.open_link_bar();
     });
 
     let s = state.clone();
     on_key_with("mod+f", always(), move |_| {
-        s.todo_editor.toggle_source_find();
+        s.snippet_editor.toggle_source_find();
     });
 
     let s = state.clone();
     on_key_with("mod+v", pass(), move |_| {
-        let _ = s.todo_editor.try_paste_image_in_source();
+        let _ = s.snippet_editor.try_paste_image_in_source();
     });
+
+    if state.snippet_editor.placeholder_menu.get() {
+        let s = state.clone();
+        on_key_with("down", always(), move |_| {
+            s.snippet_editor.move_placeholder(1);
+        });
+        let s = state.clone();
+        on_key_with("up", always(), move |_| {
+            s.snippet_editor.move_placeholder(-1);
+        });
+        let s = state.clone();
+        on_key_with("enter", always(), move |_| {
+            s.snippet_editor.insert_selected_placeholder(None);
+        });
+    }
 }
 
 fn bind_keys(state: &State, store: Option<Arc<Store>>) {
@@ -1493,14 +1240,6 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
 
     let s = state.clone();
     on_key_with("down", always(), move |_| {
-        if s.editing.get() && s.placeholder_menu.get() {
-            let len = filtered_placeholders(&s.edit_content.get()).len();
-            if len > 0 {
-                let current = s.placeholder_selected.get().min(len - 1);
-                s.placeholder_selected.set((current + 1).min(len - 1));
-            }
-            return;
-        }
         if s.actions_open.get() {
             move_action(&s, 1);
         } else {
@@ -1509,11 +1248,6 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     });
     let s = state.clone();
     on_key_with("up", always(), move |_| {
-        if s.editing.get() && s.placeholder_menu.get() {
-            let current = s.placeholder_selected.get();
-            s.placeholder_selected.set(current.saturating_sub(1));
-            return;
-        }
         if s.actions_open.get() {
             move_action(&s, -1);
         } else {
@@ -1531,18 +1265,6 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
         if s.edit_clip.get().is_some() {
             return;
         }
-        if s.editing.get() && s.placeholder_menu.get() {
-            insert_placeholder(&s, s.placeholder_selected.get());
-            return;
-        }
-        if s.editing.get() {
-            // 多行输入框：Enter 交给它换行，保存用 ⌘↵ / ⌘S。
-            return;
-        }
-        if s.source.get() == Source::Todos {
-            toggle_todo(&s, db.as_deref());
-            return;
-        }
         if s.actions_open.get() {
             if s.actions_mode.get() == ActionMode::SaveFile {
                 save_now(&s);
@@ -1553,8 +1275,6 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
                     run_action(&s, store.as_deref(), item.kind);
                 }
             }
-        } else if s.source.get() == Source::Todos {
-            toggle_todo(&s, db.as_deref());
         } else {
             let plain = prefer_plain(db.as_deref());
             activate_selected(&s, db.as_deref(), true, plain);
@@ -1567,24 +1287,10 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
             save_clip_editor(&s);
             return;
         }
-        if s.editing.get() && s.placeholder_menu.get() {
-            insert_placeholder(&s, s.placeholder_selected.get());
-            return;
-        }
-        if s.editing.get() {
-            save_snippet(&s);
-            return;
-        }
         activate_selected(&s, db.as_deref(), false, false)
     });
     let s = state.clone();
     on_key_with("mod+e", always(), move |_| {
-        if s.source.get() == Source::Todos {
-            if let Some(todo) = selected_todo(&s) {
-                start_todo_editor(&s, Some(todo));
-            }
-            return;
-        }
         if s.source.get() == Source::Snippets {
             if let Some(snippet) = selected_snippet(&s) {
                 s.actions_open.set(false);
@@ -1614,9 +1320,6 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     let s = state.clone();
     let db = store.clone();
     on_key_with("shift+mod+p", always(), move |_| {
-        if s.source.get() == Source::Todos {
-            return;
-        }
         if s.source.get() == Source::Snippets {
             toggle_snippet_pin(&s, db.as_deref());
         } else {
@@ -1635,9 +1338,7 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     });
     let create = state.clone();
     on_key_with("mod+n", always(), move |_| {
-        if create.source.get() == Source::Todos {
-            start_todo_editor(&create, None);
-        } else if create.source.get() == Source::Snippets {
+        if create.source.get() == Source::Snippets {
             start_snippet_editor(&create, None, None);
         }
     });
@@ -1665,28 +1366,9 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     });
     let s = state.clone();
     on_key_with("ctrl+shift+x", always(), move |_| {
-        if s.source.get() != Source::Snippets {
+        if s.source.get() == Source::History {
             enter_action_mode(&s, ActionMode::ConfirmAll);
         }
-    });
-    let s = state.clone();
-    let db = store.clone();
-    on_key_with("alt+up", always(), move |_| {
-        if s.source.get() == Source::Todos {
-            move_todo_selected(&s, db.as_deref(), true);
-        }
-    });
-    let s = state.clone();
-    let db = store.clone();
-    on_key_with("alt+down", always(), move |_| {
-        if s.source.get() == Source::Todos {
-            move_todo_selected(&s, db.as_deref(), false);
-        }
-    });
-    let s = state.clone();
-    let db = store.clone();
-    on_key_with("mod+t", always(), move |_| {
-        save_selected_as_todo(&s, db.as_deref());
     });
     let s = state.clone();
     on_key_with("mod+k", always(), move |_| {
@@ -1702,13 +1384,7 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
             cancel_clip_editor(&s);
             return;
         }
-        if s.editing.get() && s.placeholder_menu.get() {
-            s.placeholder_menu.set(false);
-            return;
-        }
-        if s.editing.get() {
-            cancel_snippet_editor(&s);
-        } else if s.actions_open.get() {
+        if s.actions_open.get() {
             close_actions(&s);
         } else {
             reset_on_next_show();
@@ -1716,13 +1392,11 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
         }
     });
     // 面板自己的那份：设置窗口没开、主窗口不是 key 时也能用。
-    // ⌘S：历史里把选中条目存成片段；片段模式下新建。
+    // ⌘S：历史里把选中条目存成片段。
     let save_state = state.clone();
     on_key("mod+s", move |_| {
         if save_state.edit_clip.get().is_some() {
             save_clip_editor(&save_state);
-        } else if save_state.editing.get() {
-            save_snippet(&save_state);
         } else if save_state.source.get() == Source::History {
             let content = selected_clip(&save_state)
                 .and_then(|clip| clip.content)
@@ -1733,7 +1407,7 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
 
     let cycle = state.clone();
     on_key("shift+tab", move |_| {
-        if cycle.editing.get() || cycle.edit_clip.get().is_some() {
+        if cycle.edit_clip.get().is_some() {
             return;
         }
         let next = next_source(cycle.source.get());
@@ -1744,15 +1418,13 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     on_key("mod+1", move |_| switch_source(&source_1, Source::History));
     let source_2 = state.clone();
     on_key("mod+2", move |_| switch_source(&source_2, Source::Snippets));
-    let source_3 = state.clone();
-    on_key("mod+3", move |_| switch_source(&source_3, Source::Todos));
 }
 
 fn switch_source(state: &State, source: Source) {
     if state.source.get() == source {
         return;
     }
-    if state.editing.get() || state.todo_editor.is_open() || state.edit_clip.get().is_some() {
+    if state.snippet_editor.is_open() || state.edit_clip.get().is_some() {
         return;
     }
     state.actions_open.set(false);
@@ -1817,89 +1489,6 @@ fn move_action(state: &State, delta: isize) {
 }
 
 fn action_items(state: &State) -> Vec<ActionItem> {
-    if state.source.get() == Source::Todos {
-        if state.actions_mode.get() == ActionMode::ConfirmAll {
-            let mut items = vec![
-                ActionItem {
-                    kind: ActionKind::ConfirmDeleteAll,
-                    label: t!("action.clear_todos_confirm"),
-                    shortcut: "enter",
-                    destructive: true,
-                },
-                ActionItem {
-                    kind: ActionKind::Back,
-                    label: t!("editor.cancel"),
-                    shortcut: "escape",
-                    destructive: false,
-                },
-            ];
-            let query = state.actions_query.get().trim().to_lowercase();
-            if !query.is_empty() {
-                items.retain(|item| item.label.to_lowercase().contains(&query));
-            }
-            return items;
-        }
-        let open = selected_todo(state).is_some_and(|todo| !todo.done);
-        let mut items = vec![
-            ActionItem {
-                kind: ActionKind::ToggleTodo,
-                label: if open {
-                    t!("action.toggle_todo")
-                } else {
-                    t!("action.untoggle_todo")
-                },
-                shortcut: "enter",
-                destructive: false,
-            },
-            ActionItem {
-                kind: ActionKind::Edit,
-                label: t!("action.edit"),
-                shortcut: "mod+e",
-                destructive: false,
-            },
-            ActionItem {
-                kind: ActionKind::Copy,
-                label: t!("action.copy"),
-                shortcut: "mod+enter",
-                destructive: false,
-            },
-            ActionItem {
-                kind: ActionKind::CopyTodoRich,
-                label: t!("action.copy_rich"),
-                shortcut: "",
-                destructive: false,
-            },
-            ActionItem {
-                kind: ActionKind::NewTodo,
-                label: t!("action.new_todo"),
-                shortcut: "mod+n",
-                destructive: false,
-            },
-            ActionItem {
-                kind: ActionKind::Delete,
-                label: t!("action.delete"),
-                shortcut: "ctrl+x",
-                destructive: true,
-            },
-            ActionItem {
-                kind: ActionKind::DeleteCompleted,
-                label: t!("action.delete_completed"),
-                shortcut: "",
-                destructive: true,
-            },
-            ActionItem {
-                kind: ActionKind::ClearTodos,
-                label: t!("action.clear_todos"),
-                shortcut: "ctrl+shift+x",
-                destructive: true,
-            },
-        ];
-        let query = state.actions_query.get().trim().to_lowercase();
-        if !query.is_empty() {
-            items.retain(|item| item.label.to_lowercase().contains(&query));
-        }
-        return items;
-    }
     if state.source.get() == Source::Snippets {
         let pinned = selected_snippet(state).is_some_and(|snippet| snippet.pinned);
         let mut items = vec![
@@ -1935,12 +1524,6 @@ fn action_items(state: &State) -> Vec<ActionItem> {
                 kind: ActionKind::DuplicateSnippet,
                 label: t!("action.duplicate_snippet"),
                 shortcut: "mod+d",
-                destructive: false,
-            },
-            ActionItem {
-                kind: ActionKind::SaveTodoFromSelection,
-                label: t!("action.save_todo"),
-                shortcut: "mod+t",
                 destructive: false,
             },
             ActionItem {
@@ -2054,12 +1637,7 @@ fn action_items(state: &State) -> Vec<ActionItem> {
                 shortcut: "mod+s",
                 destructive: false,
             },
-            ActionItem {
-                kind: ActionKind::SaveTodoFromSelection,
-                label: t!("action.save_todo"),
-                shortcut: "mod+t",
-                destructive: false,
-            },
+
             ActionItem {
                 kind: ActionKind::Delete,
                 label: t!("action.delete"),
@@ -2155,24 +1733,9 @@ fn run_action(state: &State, store: Option<&Store>, kind: ActionKind) {
         }
         ActionKind::Copy => {
             state.actions_open.set(false);
-            if state.source.get() == Source::Todos {
-                copy_todo(state, store, false);
-                return;
-            }
             activate_selected(state, store, false, false);
         }
-        ActionKind::CopyTodoRich => {
-            state.actions_open.set(false);
-            copy_todo(state, store, true);
-        }
         ActionKind::Edit => {
-            if state.source.get() == Source::Todos {
-                if let Some(todo) = selected_todo(state) {
-                    state.actions_open.set(false);
-                    start_todo_editor(state, Some(todo));
-                }
-                return;
-            }
             if state.source.get() == Source::Snippets {
                 if let Some(snippet) = selected_snippet(state) {
                     state.actions_open.set(false);
@@ -2230,38 +1793,6 @@ fn run_action(state: &State, store: Option<&Store>, kind: ActionKind) {
             duplicate_snippet(state, store);
             close_actions(state);
         }
-        ActionKind::ToggleTodo => {
-            toggle_todo(state, store);
-            close_actions(state);
-        }
-        ActionKind::NewTodo => {
-            close_actions(state);
-            start_todo_editor(state, None);
-        }
-        ActionKind::DeleteCompleted => {
-            let Some(store) = store else {
-                return;
-            };
-            let removed = store.list_todos().unwrap_or_default();
-            match store.delete_completed_todos() {
-                Ok(_) => {
-                    for todo in removed.into_iter().filter(|todo| todo.done) {
-                        cleanup_todo_images(store, &todo.title, "");
-                    }
-                    crate::history::bump();
-                    reload(state, store);
-                    let next = default_selection(&state.rows.get());
-                    select_and_reveal(state, next);
-                    close_actions(state);
-                }
-                Err(e) => log::error!("delete completed todos: {e}"),
-            }
-        }
-        ActionKind::ClearTodos => enter_action_mode(state, ActionMode::ConfirmAll),
-        ActionKind::SaveTodoFromSelection => {
-            close_actions(state);
-            save_selected_as_todo(state, store);
-        }
         ActionKind::DeleteEntries => enter_action_mode(state, ActionMode::Range),
         ActionKind::DeleteAll => enter_action_mode(state, ActionMode::ConfirmAll),
         ActionKind::Back => {
@@ -2299,24 +1830,6 @@ fn run_action(state: &State, store: Option<&Store>, kind: ActionKind) {
             let Some(store) = store else {
                 return;
             };
-            if state.source.get() == Source::Todos {
-                let removed = store.list_todos().unwrap_or_default();
-                match store.clear_todos() {
-                    Ok(count) => {
-                        for todo in &removed {
-                            cleanup_todo_images(store, &todo.title, "");
-                        }
-                        crate::history::bump();
-                        reload(state, store);
-                        let next = default_selection(&state.rows.get());
-                        select_and_reveal(state, next);
-                        close_actions(state);
-                        flash(state, t!("flash.cleared_todos", count = count));
-                    }
-                    Err(e) => log::error!("clear todos: {e}"),
-                }
-                return;
-            }
             match store.clear_history() {
                 Ok(count) => {
                     crate::history::bump();
@@ -2357,10 +1870,6 @@ fn move_selection(state: &State, delta: isize) {
 }
 
 fn activate_selected(state: &State, store: Option<&Store>, paste: bool, plain: bool) {
-    if state.source.get() == Source::Todos {
-        activate_todo(state, store);
-        return;
-    }
     if state.source.get() == Source::Snippets {
         activate_snippet(state, store, paste, plain);
         return;
@@ -2460,96 +1969,6 @@ fn activate_selected(state: &State, store: Option<&Store>, paste: bool, plain: b
     flash(state, t!("flash.copied"));
 }
 
-fn activate_todo(state: &State, store: Option<&Store>) {
-    copy_todo(state, store, false);
-}
-
-fn copy_todo(state: &State, store: Option<&Store>, rich: bool) {
-    let Some(todo) = selected_todo(state) else {
-        return;
-    };
-    let text = todo.title.clone();
-    #[cfg(target_os = "macos")]
-    if rich {
-        let html = ::markdown::to_html(&absolute_image_paths(&text)).into_bytes();
-        crate::clipboard::write_text_formats(&text, &[("public.html".into(), html)]);
-    } else {
-        set_clipboard(text.clone());
-    }
-    #[cfg(not(target_os = "macos"))]
-    set_clipboard(text.clone());
-    if let Some(store) = store {
-        store.mark_self_write(hash_text(&text));
-    }
-    crate::hide_panel();
-    flash(state, t!("flash.copied"));
-}
-
-fn toggle_todo(state: &State, store: Option<&Store>) {
-    let Some(todo) = selected_todo(state) else {
-        return;
-    };
-    let Some(store) = store else { return };
-    if let Err(e) = store.set_todo_done(todo.id, !todo.done, now_secs()) {
-        log::error!("toggle todo {}: {e}", todo.id);
-        return;
-    }
-    crate::history::bump();
-    reload(state, store);
-    reveal_row(todo.id);
-}
-
-fn move_todo_selected(state: &State, store: Option<&Store>, up: bool) {
-    let Some(todo) = selected_todo(state) else {
-        return;
-    };
-    let Some(store) = store else { return };
-    match store.move_todo(todo.id, up) {
-        Ok(true) => {
-            crate::history::bump();
-            reload(state, store);
-            reveal_row(todo.id);
-        }
-        Ok(false) => {}
-        Err(e) => log::error!("move todo {}: {e}", todo.id),
-    }
-}
-
-/// 历史/片段里的 `⌘T`：把选中的文本存成待办并切过去。
-fn save_selected_as_todo(state: &State, store: Option<&Store>) {
-    if state.editing.get() || state.todo_editor.is_open() || state.edit_clip.get().is_some() {
-        return;
-    }
-    state.actions_open.set(false);
-    let title = match state.source.get() {
-        Source::History => selected_clip(state)
-            .and_then(|clip| clip.content)
-            .unwrap_or_default(),
-        Source::Snippets => selected_snippet(state)
-            .map(|snippet| snippet.content)
-            .unwrap_or_default(),
-        Source::Todos => return,
-    };
-    let title = title.trim();
-    if title.is_empty() {
-        flash(state, t!("todo.only_text"));
-        return;
-    }
-    let Some(store) = store else { return };
-    match store.create_todo(title, now_secs()) {
-        Ok(id) => {
-            crate::history::bump();
-            reload(state, store);
-            switch_source(state, Source::Todos);
-            state.selected.set(Some(id));
-            reveal_row(id);
-        }
-        Err(e) => {
-            log::error!("save as todo: {e}");
-            flash(state, t!("todo.failed"));
-        }
-    }
-}
 
 fn toggle_snippet_pin(state: &State, store: Option<&Store>) {
     let Some(snippet) = selected_snippet(state) else {
@@ -2604,7 +2023,7 @@ fn activate_snippet(state: &State, store: Option<&Store>, paste: bool, plain: bo
         set_clipboard(text.clone());
     } else {
         // 片段按 Markdown 写：粘出富文本，⇧↵ 粘源码。
-        let html = ::markdown::to_html(&text).into_bytes();
+        let html = ::markdown::to_html(&absolute_image_paths(&text)).into_bytes();
         crate::clipboard::write_text_formats(&text, &[("public.html".into(), html)]);
     }
     #[cfg(not(target_os = "macos"))]
@@ -2659,30 +2078,6 @@ fn toggle_pin(state: &State, store: Option<&Store>) {
 }
 
 fn delete_selected(state: &State, store: Option<&Store>) {
-    if state.source.get() == Source::Todos {
-        let Some(todo) = selected_todo(state) else {
-            return;
-        };
-        let Some(store) = store else { return };
-        let previous_rows = state.rows.get();
-        if let Err(e) = store.delete_todo(todo.id) {
-            log::error!("delete todo {}: {e}", todo.id);
-            return;
-        }
-        cleanup_todo_images(store, &todo.title, "");
-        crate::history::bump();
-        reload(state, store);
-        let rows = state.rows.get();
-        let (next, jump_to_top) = selection_after_delete(&previous_rows, &rows, todo.id);
-        state.selected.set(next);
-        if jump_to_top {
-            if let Some(id) = next {
-                reveal_row(id);
-            }
-        }
-        flash(state, t!("flash.deleted"));
-        return;
-    }
     if state.source.get() == Source::Snippets {
         let Some(snippet) = selected_snippet(state) else {
             return;
@@ -2693,6 +2088,7 @@ fn delete_selected(state: &State, store: Option<&Store>) {
             log::error!("delete snippet {}: {e}", snippet.id);
             return;
         }
+        cleanup_snippet_images(store, &snippet.content, "");
         crate::history::bump();
         reload(state, store);
         let rows = state.rows.get();
@@ -2806,7 +2202,6 @@ fn search_box(state: State) -> impl IntoElement {
                 .placeholder(move || match state.source.get() {
                     Source::History => t!("panel.search"),
                     Source::Snippets => t!("panel.search_snippets"),
-                    Source::Todos => t!("panel.search_todos"),
                 })
                 .placeholder_color(rgb(0x8A8178))
                 .text_color(theme::fg())
@@ -2817,9 +2212,7 @@ fn search_box(state: State) -> impl IntoElement {
                     let state = state.clone();
                     move |key: &str| {
                         if key == "Escape" {
-                            if state.editing.get() {
-                                cancel_snippet_editor(&state);
-                            } else if state.actions_open.get() {
+                            if state.actions_open.get() {
                                 close_actions(&state);
                             } else {
                                 reset_on_next_show();
@@ -2877,7 +2270,6 @@ enum RowKey {
     Section(String),
     Clip(i64),
     Snippet(i64),
-    Todo(i64),
 }
 
 fn sidebar(state: State) -> impl IntoElement {
@@ -2899,7 +2291,6 @@ fn sidebar(state: State) -> impl IntoElement {
                         Row::Section(label) => RowKey::Section(label.clone()),
                         Row::Clip(clip) => RowKey::Clip(clip.id),
                         Row::Snippet(snippet) => RowKey::Snippet(snippet.id),
-                        Row::Todo(todo) => RowKey::Todo(todo.id),
                     },
                     move |row, _index| match row.get() {
                         Row::Section(label) => view().px_4().pt_4().pb_2().child(
@@ -3081,128 +2472,7 @@ fn sidebar(state: State) -> impl IntoElement {
                                         ),
                                 )
                         }
-                        Row::Todo(todo) => {
-                            let id = todo.id;
-                            let menu_state = state.clone();
-                            let todos = state.todos;
-                            let lookup = move |id: i64| {
-                                todos.get().into_iter().find(|todo| todo.id == id)
-                            };
-                            view()
-                                .element_ref(&row_ref(id))
-                                .flex_row()
-                                .items_center()
-                                .gap_3()
-                                .mx_2()
-                                .px_2()
-                                .py_2()
-                                .rounded(px(8.0))
-                                .bg(move || {
-                                    if selected.get() == Some(id) {
-                                        theme::glass_accent()
-                                    } else {
-                                        AdaptiveColor::TRANSPARENT
-                                    }
-                                })
-                                .on_press(move |_event: &PressEvent| {
-                                    selected.set(Some(id));
-                                })
-                                .on_context_menu(move |_event: &nsh_core::ContextMenuEvent| {
-                                    selected.set(Some(id));
-                                    enter_action_mode(&menu_state, ActionMode::Main);
-                                })
-                                .child({
-                                    let check_state = state.clone();
-                                    view()
-                                        .on_press(move |event: &PressEvent| {
-                                            selected.set(Some(id));
-                                            if event.clicks == 1 {
-                                                if let Some(store) = crate::history::init() {
-                                                    toggle_todo(
-                                                        &check_state,
-                                                        Some(store.as_ref()),
-                                                    );
-                                                }
-                                            }
-                                        })
-                                        .cursor_pointer()
-                                        .size(px(16.0))
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(move || {
-                                            if lookup(id).is_some_and(|todo| todo.done) {
-                                                theme::primary()
-                                            } else {
-                                                theme::border()
-                                            }
-                                        })
-                                        .bg(move || {
-                                            if lookup(id).is_some_and(|todo| todo.done) {
-                                                theme::primary()
-                                            } else {
-                                                AdaptiveColor::TRANSPARENT
-                                            }
-                                        })
-                                        .child(dynamic(move || {
-                                            if lookup(id).is_some_and(|todo| todo.done) {
-                                                text("✓")
-                                                    .text_size(px(10.0))
-                                                    .text_color(theme::on_primary())
-                                                    .into_element()
-                                            } else {
-                                                view().into_element()
-                                            }
-                                        }))
-                                })
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            text(move || {
-                                                lookup(id)
-                                                    .map(|todo| todo_row_title(&todo.title))
-                                                    .unwrap_or_default()
-                                            })
-                                            .truncate()
-                                            .text_size(px(13.0))
-                                            .text_color(move || {
-                                                if lookup(id).is_some_and(|todo| todo.done) {
-                                                    theme::muted_fg()
-                                                } else if selected.get() == Some(id) {
-                                                    theme::accent_fg()
-                                                } else {
-                                                    theme::fg()
-                                                }
-                                            }),
-                                        )
-                                        .child(dynamic(move || {
-                                            let lines = lookup(id)
-                                                .map(|todo| todo.title.lines().count())
-                                                .unwrap_or(0);
-                                            if lines <= 1 {
-                                                return view().into_element();
-                                            }
-                                            view()
-                                                .px_1()
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(theme::glass_card())
-                                                .border_1()
-                                                .border_color(theme::border())
-                                                .child(
-                                                    text(t!("todo.lines", count = lines))
-                                                        .text_size(px(10.0))
-                                                        .text_color(theme::muted_fg()),
-                                                )
-                                                .into_element()
-                                        })),
-                                )
-                        }
+
                     },
                 ))),
         )
@@ -3244,148 +2514,6 @@ fn icon_box(clip: &Clip) -> impl IntoElement {
 
 // ---------------------------------------------------------------- 预览
 
-/// 一个可插入的占位符。
-#[derive(Clone)]
-struct PlaceholderItem {
-    token: String,
-    label: String,
-    sample: String,
-}
-
-fn placeholder_items() -> Vec<PlaceholderItem> {
-    vec![
-        PlaceholderItem {
-            token: "{time}".into(),
-            label: t!("snippet.time"),
-            sample: crate::snippet_text::expand("{time}"),
-        },
-        PlaceholderItem {
-            token: "{date}".into(),
-            label: t!("snippet.date"),
-            sample: crate::snippet_text::expand("{date}"),
-        },
-        PlaceholderItem {
-            token: "{datetime}".into(),
-            label: t!("snippet.datetime"),
-            sample: crate::snippet_text::expand("{datetime}"),
-        },
-        PlaceholderItem {
-            token: "{weekday}".into(),
-            label: t!("snippet.weekday"),
-            sample: crate::snippet_text::expand("{weekday}"),
-        },
-        PlaceholderItem {
-            token: "{date format=\"yyyy-MM-dd\"}".into(),
-            label: t!("snippet.custom_format"),
-            sample: "{date format=\"yyyy-MM-dd\"}".into(),
-        },
-    ]
-}
-
-/// `{` 之后还没闭合的那段就是筛选词；没有就返回 `None`。
-fn placeholder_query(content: &str) -> Option<String> {
-    let at = content.rfind('{')?;
-    let tail = &content[at + 1..];
-    if tail.contains('}') || tail.chars().count() > 24 {
-        return None;
-    }
-    Some(tail.to_string())
-}
-
-fn filtered_placeholders(content: &str) -> Vec<PlaceholderItem> {
-    let query = placeholder_query(content)
-        .unwrap_or_default()
-        .to_lowercase();
-    placeholder_items()
-        .into_iter()
-        .filter(|item| {
-            query.is_empty()
-                || item.label.to_lowercase().contains(&query)
-                || item.token.to_lowercase().contains(&query)
-        })
-        .collect()
-}
-
-fn insert_placeholder(state: &State, index: usize) {
-    let content = state.edit_content.get();
-    let items = filtered_placeholders(&content);
-    if items.is_empty() {
-        return;
-    }
-    let item = &items[index.min(items.len() - 1)];
-    let head = match content.rfind('{') {
-        Some(at) => &content[..at],
-        None => content.as_str(),
-    };
-    state.edit_content.set(format!("{head}{}", item.token));
-    state.placeholder_menu.set(false);
-}
-
-/// 输入 `{` 时弹出：时间类占位符 + 自定义格式；输入文字筛选，方向键选择。
-fn placeholder_menu(state: State) -> impl IntoElement {
-    dynamic(move || {
-        let content = state.edit_content.get();
-        if !state.placeholder_menu.get() || placeholder_query(&content).is_none() {
-            return view().into_element();
-        }
-        let items = filtered_placeholders(&content);
-        if items.is_empty() {
-            return view().into_element();
-        }
-        let selected = state.placeholder_selected.get().min(items.len() - 1);
-
-        let mut list = view()
-            .absolute()
-            .top(px(56.0))
-            .left(px(8.0))
-            .right(px(8.0))
-            .z_index(30)
-            .flex_col()
-            .p_2()
-            .rounded(px(10.0))
-            .bg(theme::card())
-            .border_1()
-            .border_color(theme::border())
-            .shadow_md();
-
-        for (index, item) in items.into_iter().enumerate() {
-            let row_state = state.clone();
-            let active = index == selected;
-            list = list.child(
-                view()
-                    .on_press(move |_event: &PressEvent| insert_placeholder(&row_state, index))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(7.0))
-                    .cursor_pointer()
-                    .bg(if active {
-                        theme::glass_accent()
-                    } else {
-                        AdaptiveColor::TRANSPARENT
-                    })
-                    .child(
-                        text(item.label.clone())
-                            .text_size(px(12.0))
-                            .text_color(if active {
-                                theme::accent_fg()
-                            } else {
-                                theme::fg()
-                            }),
-                    )
-                    .child(
-                        text(item.sample.clone())
-                            .text_size(px(11.0))
-                            .text_color(theme::muted_fg()),
-                    ),
-            );
-        }
-        list.into_element()
-    })
-}
-
 fn preview_pane(state: State) -> impl IntoElement {
     view()
         .flex_1()
@@ -3395,9 +2523,6 @@ fn preview_pane(state: State) -> impl IntoElement {
 
 fn preview_content(state: State) -> impl IntoElement {
     let root = view().flex_1().flex_col();
-    if state.source.get() == Source::Todos {
-        return root.child(todo_preview(state.clone()));
-    }
     if state.source.get() == Source::Snippets {
         return root.child(snippet_preview(state.clone()));
     }
@@ -3411,73 +2536,6 @@ fn preview_content(state: State) -> impl IntoElement {
             .child(view().flex_1().p_6().child(preview_body(clip.clone())))
             .child(information(clip)),
     }
-}
-
-fn todo_preview(state: State) -> impl IntoElement {
-    let mut root = view().flex_1().flex_col();
-    match selected_todo(&state) {
-        None => {
-            root = root.items_center().justify_center().child(
-                text(t!("panel.empty_todos"))
-                    .text_size(px(13.0))
-                    .text_color(theme::muted_fg()),
-            );
-        }
-        Some(todo) => {
-            let edit_state = state.clone();
-            let edit_todo = todo.clone();
-            let last_click = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
-            root = root
-                .child(
-                    view()
-                        .test_id("todo-preview")
-                        .flex_1()
-                        .p_6()
-                        .on_press(move |_event: &PressEvent| {
-                            let now = std::time::Instant::now();
-                            if let Some(prev) = last_click.get() {
-                                if now.duration_since(prev) <= Duration::from_millis(350) {
-                                    last_click.set(None);
-                                    start_todo_editor(&edit_state, Some(edit_todo.clone()));
-                                    return;
-                                }
-                            }
-                            last_click.set(Some(now));
-                        })
-                        .child(
-                            scroll()
-                                .flex_1()
-                                .child(markdown::todo_markdown_preview(todo.title.clone())),
-                        ),
-                )
-                .child(todo_information(&todo));
-        }
-    }
-    root
-}
-
-fn todo_information(todo: &Todo) -> impl IntoElement {
-    let mut info = view()
-        .flex_col()
-        .gap_3()
-        .px_6()
-        .py_5()
-        .border_t(px(1.0))
-        .border_t_color(theme::border())
-        .child(
-            text(t!("meta.info"))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::muted_fg()),
-        )
-        .child(info_row(
-            t!("meta.created_at"),
-            format_time(todo.created_at),
-        ));
-    if let Some(at) = todo.completed_at {
-        info = info.child(info_row(t!("meta.completed_at"), format_time(at)));
-    }
-    info
 }
 
 fn snippet_preview(state: State) -> impl IntoElement {
@@ -3693,15 +2751,6 @@ fn snippet_icon() -> View {
     ])
 }
 
-/// 底栏的来源图标：待办（方框加勾）。
-fn todo_icon() -> View {
-    view().size(px(14.0)).items_center().justify_center().child(
-        text("☑")
-            .text_size(px(13.0))
-            .text_color(theme::muted_fg()),
-    )
-}
-
 fn footer(state: State) -> impl IntoElement {
     let state = state.clone();
     dynamic(move || footer_inner(state.clone()))
@@ -3711,7 +2760,6 @@ fn footer_inner(state: State) -> impl IntoElement {
     let total = match state.source.get() {
         Source::History => state.clips.get().len(),
         Source::Snippets => state.snippets.get().len(),
-        Source::Todos => state.todos.get().len(),
     };
     let visible = visible_ids(&state.rows.get()).len();
     let count = if visible == total {
@@ -3747,7 +2795,6 @@ fn source_toggle(state: State, count: String) -> impl IntoElement {
     let label = match state.source.get() {
         Source::History => t!("source.history"),
         Source::Snippets => t!("source.snippets"),
-        Source::Todos => t!("source.todos"),
     };
     view()
         .test_id("source-toggle")
@@ -3764,7 +2811,6 @@ fn source_toggle(state: State, count: String) -> impl IntoElement {
         .child(match state.source.get() {
             Source::History => clipboard_icon().into_element(),
             Source::Snippets => snippet_icon().into_element(),
-            Source::Todos => todo_icon().into_element(),
         })
         .child(
             text(label)
@@ -3947,21 +2993,11 @@ mod markdown_tests {
     }
 
     #[test]
-    fn todo_rows_use_the_first_plain_line() {
+    fn snippet_image_refs_only_match_saved_images() {
+        let body = "text\n![a](snippet-images/abc.png)\n![b](https://example.com/x.png)";
         assert_eq!(
-            super::todo_row_title("# Release 0.4.0\n- write release notes"),
-            "Release 0.4.0"
-        );
-        assert_eq!(super::todo_row_title("\n- **bold** todo"), "bold todo");
-        assert_eq!(super::todo_row_title("  "), "");
-    }
-
-    #[test]
-    fn todo_image_refs_only_match_saved_images() {
-        let body = "text\n![a](todo-images/abc.png)\n![b](https://example.com/x.png)";
-        assert_eq!(
-            super::markdown::todo_image_refs(body),
-            vec!["todo-images/abc.png"]
+            super::markdown::snippet_image_refs(body),
+            vec!["snippet-images/abc.png"]
         );
         assert!(super::markdown::resolve_local_image("https://example.com/x.png").is_none());
     }
@@ -3971,30 +3007,30 @@ mod markdown_tests {
         let dir = std::env::temp_dir().join(format!("podnook-images-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let bytes = vec![0x89, b'P', b'N', b'G'];
-        let path = super::markdown::save_todo_image_bytes(&dir, "image/png", &bytes)
+        let path = super::markdown::save_snippet_image_bytes(&dir, "image/png", &bytes)
             .expect("image saved");
-        assert!(path.starts_with("todo-images/"));
+        assert!(path.starts_with("snippet-images/"));
         assert!(path.ends_with(".png"));
         assert_eq!(std::fs::read(dir.join(&path)).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn cleanup_keeps_images_other_todos_reference() {
+    fn cleanup_keeps_images_other_snippets_reference() {
         let dir = std::env::temp_dir().join(format!("podnook-cleanup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("todo-images")).unwrap();
+        std::fs::create_dir_all(dir.join("snippet-images")).unwrap();
         let store = podnook_core::db::Store::open_in_memory(dir.clone()).unwrap();
-        let keep = dir.join("todo-images/keep.png");
-        let drop = dir.join("todo-images/drop.png");
+        let keep = dir.join("snippet-images/keep.png");
+        let drop = dir.join("snippet-images/drop.png");
         std::fs::write(&keep, [1]).unwrap();
         std::fs::write(&drop, [2]).unwrap();
         store
-            .create_todo("![a](todo-images/keep.png)", 0)
+            .create_snippet("kept", "![a](snippet-images/keep.png)", "", 0)
             .unwrap();
 
-        let old = "![a](todo-images/keep.png)\n![b](todo-images/drop.png)";
-        super::markdown::cleanup_todo_images_in(&dir, &store, old, "");
+        let old = "![a](snippet-images/keep.png)\n![b](snippet-images/drop.png)";
+        super::markdown::cleanup_snippet_images_in(&dir, &store, old, "");
 
         assert!(keep.exists());
         assert!(!drop.exists());

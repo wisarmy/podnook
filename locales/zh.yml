@@ -9,9 +9,8 @@ tray:
   quit: "退出"
 
 source:
-  history: "历史"
+  history: "剪贴板历史"
   snippets: "片段"
-  todos: "待办"
 
 kind:
   text: "文本"
@@ -26,15 +25,11 @@ group:
   pinned: "已固定"
   today: "今天"
   earlier: "更早"
-  todo_open: "待办"
-  todo_done: "已完成"
 
 panel:
   search: "搜索剪贴板历史…"
   search_snippets: "搜索片段…"
-  search_todos: "搜索待办…"
   empty_snippets: "还没有片段，按 ⌘N 新建"
-  empty_todos: "还没有待办，按 ⌘N 添加"
   actions: "操作"
   empty: "复制点什么，就会出现在这里"
   no_actions: "没有匹配的操作"
@@ -52,7 +47,6 @@ editor:
 
 action:
   paste: "粘贴"
-  copy_rich: "复制为富文本"
   copy: "仅复制"
   paste_plain: "粘贴为纯文本"
   edit: "编辑内容"
@@ -71,13 +65,6 @@ action:
   duplicate_snippet: "复制一份"
   save_snippet: "保存为片段…"
   new_snippet: "新建片段…"
-  toggle_todo: "标记完成"
-  untoggle_todo: "取消完成"
-  new_todo: "新建待办"
-  delete_completed: "删除已完成"
-  clear_todos: "清空待办…"
-  clear_todos_confirm: "确认清空全部待办"
-  save_todo: "存为待办"
 
 range:
   m5: "5 分钟"
@@ -95,7 +82,6 @@ flash:
   deleted: "已删除"
   deleted_recent: "已删除最近 %{range} 的 %{count} 条（固定项保留）"
   cleared: "已清空 %{count} 条历史"
-  cleared_todos: "已清空 %{count} 条待办"
   saved_to: "已保存到 %{path}"
   save_failed: "保存失败，检查路径后重试"
   cannot_open: "这个条目不能打开"
@@ -115,8 +101,6 @@ meta:
   path: "路径"
   size: "大小"
   copied_at: "复制于"
-  created_at: "创建于"
-  completed_at: "完成于"
   unknown: "未知"
 
 preview:
@@ -213,15 +197,9 @@ snippet:
   datetime: "日期与时间"
   weekday: "星期"
   custom_format: "自定义格式"
-  hint: "支持 Markdown；输入 { 插入日期或时间占位符"
-  empty: "片段内容不能为空"
-  failed: "保存片段失败"
-
-todo:
-  title: "待办"
-  hint: "⌘S / ⌘↵ 保存 · ⌘/ 源码 · ⌘K 链接"
+  hint: "⌘S / ⌘↵ 保存 · ⌘/ 源码 · ⌘K 链接 · { 占位符"
   source_hint: "⌘S / ⌘↵ 保存 · ⌘/ 排版 · ⌘F 查找"
-  placeholder: "用 Markdown 写待办…"
+  placeholder: "用 Markdown 写片段…（输入 { 插入占位符）"
   source: "源码"
   rich: "排版"
   discard_prompt: "有未保存改动 — 再按一次 Esc 放弃"
@@ -249,7 +227,5 @@ todo:
   tb_table: "表格"
   tb_rule: "分割线"
   tb_link: "链接"
-  empty: "待办内容不能为空"
-  failed: "保存待办失败"
-  lines: "%{count} 行"
-  only_text: "只有文本可以存为待办"
+  empty: "片段内容不能为空"
+  failed: "保存片段失败"

@@ -1,9 +1,9 @@
-//! Todos Markdown 编辑器与 Markdown 预览组件。
+//! Snippets Markdown 编辑器与 Markdown 预览组件。
 //!
 //! 编辑态主模式为基于 `nsh_base::rich_editor` 的所见即所得（WYSIWYG），
 //! 支持 `⌘/` 切换到带 Markdown 语法高亮的 `nsh_base::editor` 源码模式；
 //! 两者通过 `MarkdownFormat` 双向同步，底层始终持久化纯 Markdown。
-//! 预览态基于 `nsh_base::text_view`，Todos 与 Snippets 共用渲染样式。
+//! 预览态基于 `nsh_base::text_view`，展开并高亮 `{date}` / `{time}` 等占位符。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -29,6 +29,7 @@ use nsh_base::text_view::{
 };
 use nsh_core::element::{Style, StyleRefinement, open_url};
 use nsh_core::prelude::*;
+use podnook_core::Snippet;
 use podnook_core::db::Store;
 use serde_json::{Value, json};
 
@@ -75,7 +76,7 @@ fn build_session(markdown_src: &str) -> EditorSession {
     if !markdown_src.trim().is_empty() {
         match MarkdownFormat::default().parse(&schema, markdown_src) {
             Ok(doc) => config = config.doc(doc),
-            Err(err) => log::warn!("parse todo markdown failed: {err}"),
+            Err(err) => log::warn!("parse snippet markdown failed: {err}"),
         }
     }
     let state = EditorState::create(config).expect("valid initial editor state");
@@ -89,16 +90,81 @@ fn serialize_doc(doc: &Node) -> String {
         .unwrap_or_default()
 }
 
-/// 待办 Markdown 编辑器的完整 UI 状态。
+/// 一个可插入的时间/日期占位符。
 #[derive(Clone)]
-pub struct TodoEditorState {
+pub struct PlaceholderItem {
+    pub token: String,
+    pub label: String,
+    pub sample: String,
+}
+
+pub fn placeholder_items() -> Vec<PlaceholderItem> {
+    vec![
+        PlaceholderItem {
+            token: "{time}".into(),
+            label: t!("snippet.time"),
+            sample: crate::snippet_text::expand("{time}"),
+        },
+        PlaceholderItem {
+            token: "{date}".into(),
+            label: t!("snippet.date"),
+            sample: crate::snippet_text::expand("{date}"),
+        },
+        PlaceholderItem {
+            token: "{datetime}".into(),
+            label: t!("snippet.datetime"),
+            sample: crate::snippet_text::expand("{datetime}"),
+        },
+        PlaceholderItem {
+            token: "{weekday}".into(),
+            label: t!("snippet.weekday"),
+            sample: crate::snippet_text::expand("{weekday}"),
+        },
+        PlaceholderItem {
+            token: "{date format=\"yyyy-MM-dd\"}".into(),
+            label: t!("snippet.custom_format"),
+            sample: "{date format=\"yyyy-MM-dd\"}".into(),
+        },
+    ]
+}
+
+/// `{` 之后还没闭合的那段就是筛选词；没有就返回 `None`。
+pub fn placeholder_query_in(text: &str) -> Option<String> {
+    let at = text.rfind('{')?;
+    let tail = &text[at + 1..];
+    if tail.contains('}') || tail.contains('\n') || tail.chars().count() > 24 {
+        return None;
+    }
+    Some(tail.to_string())
+}
+
+pub fn filtered_placeholders(query: &str) -> Vec<PlaceholderItem> {
+    let q = query.to_lowercase();
+    placeholder_items()
+        .into_iter()
+        .filter(|item| {
+            q.is_empty()
+                || item.label.to_lowercase().contains(&q)
+                || item.token.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// 片段 Markdown 编辑器的完整 UI 状态。
+#[derive(Clone)]
+pub struct SnippetEditorState {
     pub open: Signal<bool>,
-    pub todo_id: Signal<Option<i64>>,
+    pub snippet_id: Signal<Option<i64>>,
+    pub name: Signal<String>,
+    pub initial_name: Signal<String>,
+    pub keyword: Signal<String>,
+    pub initial_keyword: Signal<String>,
     pub initial_markdown: Signal<String>,
     pub markdown_text: Signal<String>,
     pub source_mode: Signal<bool>,
     pub session: Signal<Option<EditorSession>>,
     pub session_key: Signal<u64>,
+    pub source_key: Signal<u64>,
     pub focus_gen: Signal<u64>,
     pub revision: Signal<u64>,
     pub selection_empty: Signal<bool>,
@@ -109,21 +175,30 @@ pub struct TodoEditorState {
     pub find_query: Signal<String>,
     pub find_result: Signal<EditorSearchResult>,
     pub find_input: ElementRef,
+    pub placeholder_menu: Signal<bool>,
+    pub placeholder_query: Signal<String>,
+    pub placeholder_selected: Signal<usize>,
     pub confirm_discard: Signal<bool>,
+    pub name_input: ElementRef,
     pub rich_ref: ComponentRef<RichEditor>,
     pub source_ref: ComponentRef<Editor>,
 }
 
-impl TodoEditorState {
+impl SnippetEditorState {
     pub fn new() -> Self {
         Self {
             open: signal(false),
-            todo_id: signal(None),
+            snippet_id: signal(None),
+            name: signal(String::new()),
+            initial_name: signal(String::new()),
+            keyword: signal(String::new()),
+            initial_keyword: signal(String::new()),
             initial_markdown: signal(String::new()),
             markdown_text: signal(String::new()),
             source_mode: signal(false),
             session: signal(None),
             session_key: signal(0),
+            source_key: signal(0),
             focus_gen: signal(0),
             revision: signal(0),
             selection_empty: signal(true),
@@ -134,7 +209,11 @@ impl TodoEditorState {
             find_query: signal(String::new()),
             find_result: signal(EditorSearchResult::default()),
             find_input: element_ref(),
+            placeholder_menu: signal(false),
+            placeholder_query: signal(String::new()),
+            placeholder_selected: signal(0),
             confirm_discard: signal(false),
+            name_input: element_ref(),
             rich_ref: component_ref(),
             source_ref: component_ref(),
         }
@@ -144,9 +223,26 @@ impl TodoEditorState {
         self.open.get()
     }
 
-    /// 打开编辑器：新建（`None`）或编辑已有待办（`Some((id, body))`）。
-    pub fn open_with(&self, todo_id: Option<i64>, body: String) {
-        self.todo_id.set(todo_id);
+    /// 打开编辑器：新建（`existing = None`）或编辑已有片段；`content` 为预填正文。
+    pub fn open_with(&self, existing: Option<Snippet>, content: Option<String>) {
+        let id = existing.as_ref().map(|s| s.id);
+        let name = existing
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let keyword = existing
+            .as_ref()
+            .map(|s| s.keyword.clone())
+            .unwrap_or_default();
+        let body = content
+            .or_else(|| existing.map(|s| s.content))
+            .unwrap_or_default();
+
+        self.snippet_id.set(id);
+        self.name.set(name.clone());
+        self.initial_name.set(name.clone());
+        self.keyword.set(keyword.clone());
+        self.initial_keyword.set(keyword);
         self.initial_markdown.set(body.clone());
         self.markdown_text.set(body.clone());
         self.source_mode.set(false);
@@ -154,18 +250,29 @@ impl TodoEditorState {
         self.link_url.set(String::new());
         self.find_open.set(false);
         self.find_query.set(String::new());
+        self.placeholder_menu.set(false);
+        self.placeholder_query.set(String::new());
+        self.placeholder_selected.set(0);
         self.confirm_discard.set(false);
         self.selection_empty.set(true);
         self.install_session(&body);
         self.open.set(true);
-        self.focus_editor();
+
+        if name.is_empty() {
+            let name_ref = self.name_input;
+            set_timeout(Duration::from_millis(20), move || name_ref.focus());
+        } else {
+            self.focus_editor();
+        }
     }
 
     fn install_session(&self, md: &str) {
         let session = build_session(md);
         self.session.set(Some(session));
-        self.session_key.set(self.session_key.get_untracked().wrapping_add(1));
-        self.revision.set(self.revision.get_untracked().wrapping_add(1));
+        self.session_key
+            .set(self.session_key.get_untracked().wrapping_add(1));
+        self.revision
+            .set(self.revision.get_untracked().wrapping_add(1));
     }
 
     /// 当前最新的 Markdown 正文（若在排版态，从实时文档序列化）。
@@ -179,6 +286,12 @@ impl TodoEditorState {
     }
 
     pub fn is_dirty(&self) -> bool {
+        if self.name.get().trim() != self.initial_name.get().trim() {
+            return true;
+        }
+        if self.keyword.get().trim() != self.initial_keyword.get().trim() {
+            return true;
+        }
         let current = self.current_markdown();
         let initial = self.initial_markdown.get();
         if current.trim() == initial.trim() {
@@ -197,6 +310,7 @@ impl TodoEditorState {
         self.open.set(false);
         self.link_open.set(false);
         self.find_open.set(false);
+        self.placeholder_menu.set(false);
         self.confirm_discard.set(false);
         self.session.set(None);
     }
@@ -208,6 +322,7 @@ impl TodoEditorState {
         }
         self.link_open.set(false);
         self.find_open.set(false);
+        self.placeholder_menu.set(false);
         self.confirm_discard.set(false);
         if self.source_mode.get() {
             let md = self.markdown_text.get();
@@ -216,6 +331,8 @@ impl TodoEditorState {
         } else {
             let md = self.current_markdown();
             self.markdown_text.set(md);
+            self.source_key
+                .set(self.source_key.get_untracked().wrapping_add(1));
             self.source_mode.set(true);
         }
         self.focus_editor();
@@ -223,7 +340,7 @@ impl TodoEditorState {
 
     pub fn bump_focus_gen(&self) {
         let focus_gen = self.focus_gen;
-        // 延后到编辑器自身的 focus effect 注册完按键表之后，再置顶待办编辑页的 7 个外层快捷键。
+        // 延后到编辑器自身的 focus effect 注册完按键表之后，再置顶编辑页外层快捷键。
         set_timeout(Duration::from_millis(0), move || {
             focus_gen.set(focus_gen.get_untracked().wrapping_add(1));
         });
@@ -252,10 +369,16 @@ impl TodoEditorState {
         if !self.open.get() || self.source_mode.get() {
             return;
         }
+        self.placeholder_menu.set(false);
         let existing = self
             .session
             .get()
-            .and_then(|s| s.get_attributes("link").get("href").and_then(Value::as_str).map(str::to_owned))
+            .and_then(|s| {
+                s.get_attributes("link")
+                    .get("href")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .unwrap_or_default();
         self.link_url.set(existing);
         self.link_open.set(true);
@@ -343,10 +466,88 @@ impl TodoEditorState {
     fn sync_from_session(&self) {
         if let Some(session) = self.session.get() {
             let state = session.state();
-            self.markdown_text.set(serialize_doc(state.doc()));
-            self.selection_empty.set(state.selection().empty());
+            let md = serialize_doc(state.doc());
+            self.markdown_text.set(md);
+            let sel = state.selection();
+            self.selection_empty.set(sel.empty());
             self.confirm_discard.set(false);
-            self.revision.set(self.revision.get_untracked().wrapping_add(1));
+            self.revision
+                .set(self.revision.get_untracked().wrapping_add(1));
+
+            if sel.empty() {
+                let pos = sel.from();
+                let start = pos.saturating_sub(32);
+                let tail = state.doc().text_between(start, pos, Some("\n"), None);
+                self.update_placeholder_from_tail(&tail);
+            } else {
+                self.placeholder_menu.set(false);
+            }
+        }
+    }
+
+    fn update_placeholder_from_tail(&self, tail: &str) {
+        if let Some(query) = placeholder_query_in(tail) {
+            if tail.ends_with('{') || self.placeholder_menu.get() {
+                self.placeholder_query.set(query);
+                self.placeholder_selected.set(0);
+                self.placeholder_menu.set(true);
+                return;
+            }
+        }
+        if self.placeholder_menu.get() {
+            self.placeholder_menu.set(false);
+        }
+    }
+
+    pub fn move_placeholder(&self, delta: isize) {
+        let len = filtered_placeholders(&self.placeholder_query.get()).len();
+        if len == 0 {
+            return;
+        }
+        let current = self.placeholder_selected.get().min(len - 1) as isize;
+        let next = (current + delta).clamp(0, len as isize - 1) as usize;
+        self.placeholder_selected.set(next);
+    }
+
+    pub fn insert_selected_placeholder(&self, index: Option<usize>) {
+        let query = self.placeholder_query.get();
+        let items = filtered_placeholders(&query);
+        if items.is_empty() {
+            self.placeholder_menu.set(false);
+            return;
+        }
+        let idx = index
+            .unwrap_or_else(|| self.placeholder_selected.get())
+            .min(items.len() - 1);
+        let token = items[idx].token.clone();
+
+        if self.source_mode.get() {
+            let content = self.markdown_text.get();
+            let head = match content.rfind('{') {
+                Some(at) => &content[..at],
+                None => content.as_str(),
+            };
+            let updated = format!("{head}{token}");
+            self.markdown_text.set(updated);
+            self.source_key
+                .set(self.source_key.get_untracked().wrapping_add(1));
+            self.placeholder_menu.set(false);
+            self.focus_editor();
+            return;
+        }
+
+        if let Some(session) = self.session.get() {
+            let state = session.state();
+            let pos = state.selection().from();
+            let from = pos.saturating_sub(1 + query.chars().count());
+            let mut tr = state.tr();
+            tr.insert_text(&token, Some(from), Some(pos));
+            let _ = session.dispatch(tr);
+            self.placeholder_menu.set(false);
+            self.sync_from_session();
+            self.focus_editor();
+        } else {
+            self.placeholder_menu.set(false);
         }
     }
 
@@ -367,7 +568,7 @@ impl TodoEditorState {
             if !file.mime.starts_with("image/") {
                 continue;
             }
-            if let Some(rel_path) = save_todo_image_bytes(&data_dir, &file.mime, &file.data) {
+            if let Some(rel_path) = save_snippet_image_bytes(&data_dir, &file.mime, &file.data) {
                 self.run_rich_command("setImage", json!({ "src": rel_path }));
                 inserted = true;
             }
@@ -396,7 +597,7 @@ impl TodoEditorState {
             let Some(data_dir) = crate::history::data_directory() else {
                 return false;
             };
-            let Some(rel_path) = save_todo_image_bytes(&data_dir, "image/png", &png) else {
+            let Some(rel_path) = save_snippet_image_bytes(&data_dir, "image/png", &png) else {
                 return false;
             };
             let snippet = format!("![]({rel_path})\n");
@@ -420,6 +621,11 @@ impl TodoEditorState {
 
     /// Esc / 返回的分层防误触：先关内联弹条，有改动时二次确认，无改动或已确认时返回 `true` 通知关闭。
     pub fn handle_escape_or_back(&self) -> bool {
+        if self.placeholder_menu.get() {
+            self.placeholder_menu.set(false);
+            self.focus_editor();
+            return false;
+        }
         if self.link_open.get() {
             self.close_link_bar();
             return false;
@@ -438,7 +644,7 @@ impl TodoEditorState {
     }
 }
 
-/// 编辑器里自定义渲染 `image` 节点：仅解析 `todo-images/` 本地文件，拦截远程图片。
+/// 编辑器里自定义渲染 `image` 节点：仅解析 `snippet-images/` 本地文件，拦截远程图片。
 struct LocalImageNodeView;
 
 impl NodeView for LocalImageNodeView {
@@ -475,7 +681,7 @@ fn render_local_image_box(src: &str) -> AnyElement {
             .border_1()
             .border_color(theme::border())
             .child(
-                text(t!("todo.local_image_only"))
+                text(t!("snippet.local_image_only"))
                     .text_size(px(12.0))
                     .text_color(theme::muted_fg()),
             )
@@ -483,14 +689,15 @@ fn render_local_image_box(src: &str) -> AnyElement {
     }
 }
 
-/// 完整的待办 Markdown 编辑页。
-pub fn todo_editor_view(
-    editor_state: TodoEditorState,
+/// 完整的片段 Markdown 编辑页。
+pub fn snippet_editor_view(
+    editor_state: SnippetEditorState,
     on_back: impl Fn() + Clone + 'static,
     on_force_discard: impl Fn() + Clone + 'static,
     on_save: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
     let back_cb = on_back.clone();
+    let meta_back_cb = on_back.clone();
     let cancel_cb = on_back;
     let discard_cb = on_force_discard;
     let save_cb = on_save;
@@ -502,8 +709,10 @@ pub fn todo_editor_view(
         .py_4()
         .gap_3()
         .child(editor_header(editor_state.clone(), back_cb))
+        .child(metadata_row(editor_state.clone(), meta_back_cb))
         .child(
             view()
+                .relative()
                 .flex_1()
                 .flex_col()
                 .rounded(px(10.0))
@@ -524,7 +733,8 @@ pub fn todo_editor_view(
                         }
                     }
                 }))
-                .child(editor_canvas(editor_state.clone())),
+                .child(editor_canvas(editor_state.clone()))
+                .child(placeholder_menu_view(editor_state.clone())),
         )
         .child(editor_footer(
             editor_state,
@@ -535,7 +745,7 @@ pub fn todo_editor_view(
 }
 
 fn editor_header(
-    editor_state: TodoEditorState,
+    editor_state: SnippetEditorState,
     on_back: impl Fn() + 'static,
 ) -> impl IntoElement {
     view()
@@ -564,7 +774,7 @@ fn editor_header(
                         ),
                 )
                 .child(
-                    text(t!("todo.title"))
+                    text(t!("snippet.title"))
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::fg()),
@@ -572,9 +782,9 @@ fn editor_header(
         )
         .child(dynamic(move || {
             let hint = if editor_state.source_mode.get() {
-                t!("todo.source_hint")
+                t!("snippet.source_hint")
             } else {
-                t!("todo.hint")
+                t!("snippet.hint")
             };
             text(hint)
                 .text_size(px(11.0))
@@ -582,8 +792,161 @@ fn editor_header(
         }))
 }
 
+/// 片段名称与关键字输入行，紧凑排在编辑器上方。
+fn metadata_row(
+    editor_state: SnippetEditorState,
+    on_escape: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    let name = editor_state.name;
+    let keyword = editor_state.keyword;
+    let discard_name = editor_state.confirm_discard;
+    let discard_kw = editor_state.confirm_discard;
+    let esc_name = on_escape.clone();
+    let esc_kw = on_escape;
+
+    view()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(
+            view()
+                .flex_1()
+                .flex_col()
+                .gap_1()
+                .child(
+                    text(t!("snippet.name"))
+                        .text_size(px(11.0))
+                        .text_color(theme::muted_fg()),
+                )
+                .child(
+                    input()
+                        .test_id("snippet-name")
+                        .element_ref(&editor_state.name_input)
+                        .value(name)
+                        .auto_correct(false)
+                        .on_change(move |value: &str| {
+                            name.set(value.to_string());
+                            discard_name.set(false);
+                        })
+                        .on_key_press(move |key: &str| {
+                            if key == "Escape" {
+                                esc_name();
+                            }
+                        })
+                        .placeholder(t!("snippet.name"))
+                        .text_size(px(13.0))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(theme::glass_card())
+                        .border_1()
+                        .border_color(theme::border()),
+                ),
+        )
+        .child(
+            view()
+                .w(px(220.0))
+                .flex_col()
+                .gap_1()
+                .child(
+                    text(t!("snippet.keyword"))
+                        .text_size(px(11.0))
+                        .text_color(theme::muted_fg()),
+                )
+                .child(
+                    input()
+                        .test_id("snippet-keyword")
+                        .value(keyword)
+                        .auto_correct(false)
+                        .on_change(move |value: &str| {
+                            keyword.set(value.to_string());
+                            discard_kw.set(false);
+                        })
+                        .on_key_press(move |key: &str| {
+                            if key == "Escape" {
+                                esc_kw();
+                            }
+                        })
+                        .placeholder(t!("snippet.keyword_placeholder"))
+                        .text_size(px(13.0))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(theme::glass_card())
+                        .border_1()
+                        .border_color(theme::border()),
+                ),
+        )
+}
+
+/// 输入 `{` 时弹出：时间类占位符 + 自定义格式；输入文字筛选，方向键选择。
+fn placeholder_menu_view(editor_state: SnippetEditorState) -> impl IntoElement {
+    dynamic(move || {
+        if !editor_state.placeholder_menu.get() {
+            return view().into_element();
+        }
+        let items = filtered_placeholders(&editor_state.placeholder_query.get());
+        if items.is_empty() {
+            return view().into_element();
+        }
+        let selected = editor_state.placeholder_selected.get().min(items.len() - 1);
+
+        let mut list = view()
+            .absolute()
+            .top(px(46.0))
+            .left(px(12.0))
+            .w(px(320.0))
+            .z_index(30)
+            .flex_col()
+            .p_2()
+            .rounded(px(10.0))
+            .bg(theme::card())
+            .border_1()
+            .border_color(theme::border())
+            .shadow_md();
+
+        for (index, item) in items.into_iter().enumerate() {
+            let click_st = editor_state.clone();
+            let active = index == selected;
+            list = list.child(
+                view()
+                    .on_press(move |_event: &PressEvent| {
+                        click_st.insert_selected_placeholder(Some(index));
+                    })
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme::glass_accent()
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    })
+                    .child(
+                        text(item.label.clone())
+                            .text_size(px(12.0))
+                            .text_color(if active {
+                                theme::accent_fg()
+                            } else {
+                                theme::fg()
+                            }),
+                    )
+                    .child(
+                        text(item.sample.clone())
+                            .text_size(px(11.0))
+                            .text_color(theme::muted_fg()),
+                    ),
+            );
+        }
+        list.into_element()
+    })
+}
+
 /// 顶部精简工具栏：常用块/行内排版 + 右侧「排版 / 源码 (`⌘/`)」切换。
-fn formatting_toolbar(editor_state: TodoEditorState) -> impl IntoElement {
+fn formatting_toolbar(editor_state: SnippetEditorState) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -604,14 +967,14 @@ fn formatting_toolbar(editor_state: TodoEditorState) -> impl IntoElement {
                         .items_center()
                         .gap_2()
                         .child(
-                            text(t!("todo.source"))
+                            text(t!("snippet.source"))
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::muted_fg()),
                         )
                         .child(toolbar_btn(
                             "⌘F",
-                            t!("todo.find_placeholder"),
+                            t!("snippet.find_placeholder"),
                             find_active,
                             move || find_st.toggle_source_find(),
                         ))
@@ -645,87 +1008,87 @@ fn formatting_toolbar(editor_state: TodoEditorState) -> impl IntoElement {
                     .flex_wrap()
                     .child(toolbar_btn(
                         "H1",
-                        t!("todo.tb_h1"),
+                        t!("snippet.tb_h1"),
                         st.is_active("heading", Some(h1_attrs)),
                         move || st_h1.run_rich_command("toggleHeading", json!({ "level": 1 })),
                     ))
                     .child(toolbar_btn(
                         "H2",
-                        t!("todo.tb_h2"),
+                        t!("snippet.tb_h2"),
                         st.is_active("heading", Some(h2_attrs)),
                         move || st_h2.run_rich_command("toggleHeading", json!({ "level": 2 })),
                     ))
                     .child(toolbar_btn(
                         "H3",
-                        t!("todo.tb_h3"),
+                        t!("snippet.tb_h3"),
                         st.is_active("heading", Some(h3_attrs)),
                         move || st_h3.run_rich_command("toggleHeading", json!({ "level": 3 })),
                     ))
                     .child(toolbar_sep())
                     .child(toolbar_btn(
                         "B",
-                        t!("todo.tb_bold"),
+                        t!("snippet.tb_bold"),
                         st.is_active("bold", None),
                         move || st_b.run_rich_command("toggleBold", json!({})),
                     ))
                     .child(toolbar_btn(
                         "I",
-                        t!("todo.tb_italic"),
+                        t!("snippet.tb_italic"),
                         st.is_active("italic", None),
                         move || st_i.run_rich_command("toggleItalic", json!({})),
                     ))
                     .child(toolbar_btn(
                         "S",
-                        t!("todo.tb_strike"),
+                        t!("snippet.tb_strike"),
                         st.is_active("strike", None),
                         move || st_s.run_rich_command("toggleStrike", json!({})),
                     ))
                     .child(toolbar_btn(
                         "</>",
-                        t!("todo.tb_code"),
+                        t!("snippet.tb_code"),
                         st.is_active("code", None),
                         move || st_code.run_rich_command("toggleCode", json!({})),
                     ))
                     .child(toolbar_btn(
                         "↗",
-                        t!("todo.tb_link"),
+                        t!("snippet.tb_link"),
                         st.is_active("link", None) || st.link_open.get(),
                         move || st_link.open_link_bar(),
                     ))
                     .child(toolbar_sep())
                     .child(toolbar_btn(
                         "•",
-                        t!("todo.tb_bullet"),
+                        t!("snippet.tb_bullet"),
                         st.is_active("bulletList", None),
                         move || st_ul.run_rich_command("toggleBulletList", json!({})),
                     ))
                     .child(toolbar_btn(
                         "1.",
-                        t!("todo.tb_ordered"),
+                        t!("snippet.tb_ordered"),
                         st.is_active("orderedList", None),
                         move || st_ol.run_rich_command("toggleOrderedList", json!({})),
                     ))
                     .child(toolbar_btn(
                         "☑",
-                        t!("todo.tb_task"),
+                        t!("snippet.tb_task"),
                         st.is_active("taskList", None),
                         move || st_task.run_rich_command("toggleTaskList", json!({})),
                     ))
                     .child(toolbar_btn(
                         "❝",
-                        t!("todo.tb_quote"),
+                        t!("snippet.tb_quote"),
                         st.is_active("blockquote", None),
                         move || st_quote.run_rich_command("toggleBlockquote", json!({})),
                     ))
                     .child(toolbar_btn(
                         "{}",
-                        t!("todo.tb_codeblock"),
+                        t!("snippet.tb_codeblock"),
                         st.is_active("codeBlock", None),
                         move || st_cb.run_rich_command("toggleCodeBlock", json!({})),
                     ))
                     .child(toolbar_btn(
                         "⊞",
-                        t!("todo.tb_table"),
+                        t!("snippet.tb_table"),
                         st.is_active("table", None),
                         move || {
                             st_tbl.run_rich_command(
@@ -736,7 +1099,7 @@ fn formatting_toolbar(editor_state: TodoEditorState) -> impl IntoElement {
                     ))
                     .child(toolbar_btn(
                         "—",
-                        t!("todo.tb_rule"),
+                        t!("snippet.tb_rule"),
                         false,
                         move || st_hr.run_rich_command("setHorizontalRule", json!({})),
                     ))
@@ -747,12 +1110,12 @@ fn formatting_toolbar(editor_state: TodoEditorState) -> impl IntoElement {
             let is_source = editor_state.source_mode.get();
             let toggle_st = editor_state.clone();
             let label = if is_source {
-                format!("{}  ⌘/", t!("todo.rich"))
+                format!("{}  ⌘/", t!("snippet.rich"))
             } else {
-                format!("{}  ⌘/", t!("todo.source"))
+                format!("{}  ⌘/", t!("snippet.source"))
             };
             view()
-                .test_id("todo-mode-toggle")
+                .test_id("snippet-mode-toggle")
                 .on_press(move |_event: &PressEvent| toggle_st.toggle_source_mode())
                 .px_2()
                 .py_1()
@@ -827,7 +1190,7 @@ fn heading_attrs(level: i64) -> Attrs {
 }
 
 /// 选中文本时浮在选区上方的精简工具栏（Bubble Menu）。
-fn bubble_menu_view(editor_state: TodoEditorState) -> impl IntoElement {
+fn bubble_menu_view(editor_state: SnippetEditorState) -> impl IntoElement {
     dynamic(move || {
         let _ = editor_state.revision.get();
         if editor_state.selection_empty.get() || editor_state.link_open.get() {
@@ -853,38 +1216,38 @@ fn bubble_menu_view(editor_state: TodoEditorState) -> impl IntoElement {
             .border_color(theme::border())
             .child(toolbar_btn(
                 "B",
-                t!("todo.tb_bold"),
+                t!("snippet.tb_bold"),
                 editor_state.is_active("bold", None),
                 move || st_b.run_rich_command("toggleBold", json!({})),
             ))
             .child(toolbar_btn(
                 "I",
-                t!("todo.tb_italic"),
+                t!("snippet.tb_italic"),
                 editor_state.is_active("italic", None),
                 move || st_i.run_rich_command("toggleItalic", json!({})),
             ))
             .child(toolbar_btn(
                 "S",
-                t!("todo.tb_strike"),
+                t!("snippet.tb_strike"),
                 editor_state.is_active("strike", None),
                 move || st_s.run_rich_command("toggleStrike", json!({})),
             ))
             .child(toolbar_btn(
                 "</>",
-                t!("todo.tb_code"),
+                t!("snippet.tb_code"),
                 editor_state.is_active("code", None),
                 move || st_code.run_rich_command("toggleCode", json!({})),
             ))
             .child(toolbar_btn(
                 "H2",
-                t!("todo.tb_h2"),
+                t!("snippet.tb_h2"),
                 editor_state.is_active("heading", Some(h2_attrs)),
                 move || st_h2.run_rich_command("toggleHeading", json!({ "level": 2 })),
             ))
             .child(toolbar_sep())
             .child(toolbar_btn(
                 "↗",
-                t!("todo.tb_link"),
+                t!("snippet.tb_link"),
                 editor_state.is_active("link", None),
                 move || st_link.open_link_bar(),
             ))
@@ -893,7 +1256,7 @@ fn bubble_menu_view(editor_state: TodoEditorState) -> impl IntoElement {
 }
 
 /// 内联链接输入栏（`⌘K` 或点工具栏链接按钮时显示）。
-fn link_bar(editor_state: TodoEditorState) -> impl IntoElement {
+fn link_bar(editor_state: SnippetEditorState) -> impl IntoElement {
     let url = editor_state.link_url;
     let apply_st = editor_state.clone();
     let submit_st = editor_state.clone();
@@ -915,7 +1278,7 @@ fn link_bar(editor_state: TodoEditorState) -> impl IntoElement {
                 .element_ref(&editor_state.link_input)
                 .flex_1()
                 .value(url)
-                .placeholder(t!("todo.link_placeholder"))
+                .placeholder(t!("snippet.link_placeholder"))
                 .auto_correct(false)
                 .on_change(move |value: &str| url.set(value.to_string()))
                 .on_submit(move |_: &str| submit_st.apply_link())
@@ -928,21 +1291,27 @@ fn link_bar(editor_state: TodoEditorState) -> impl IntoElement {
                 .text_size(px(12.0))
                 .text_color(theme::fg()),
         )
-        .child(small_pill_button(t!("todo.link_apply"), true, move || {
-            apply_st.apply_link()
-        }))
+        .child(small_pill_button(
+            t!("snippet.link_apply"),
+            true,
+            move || apply_st.apply_link(),
+        ))
         .when(has_link, |row| {
-            row.child(small_pill_button(t!("todo.link_remove"), false, move || {
-                remove_st.remove_link()
-            }))
+            row.child(small_pill_button(
+                t!("snippet.link_remove"),
+                false,
+                move || remove_st.remove_link(),
+            ))
         })
-        .child(small_pill_button(t!("editor.cancel"), false, move || {
-            cancel_st.close_link_bar()
-        }))
+        .child(small_pill_button(
+            t!("editor.cancel"),
+            false,
+            move || cancel_st.close_link_bar(),
+        ))
 }
 
 /// 源码模式下的轻量查找栏（`⌘F`）。
-fn source_find_bar(editor_state: TodoEditorState) -> impl IntoElement {
+fn source_find_bar(editor_state: SnippetEditorState) -> impl IntoElement {
     let query = editor_state.find_query;
     let result = editor_state.find_result;
     let prev_ref = editor_state.source_ref;
@@ -964,7 +1333,7 @@ fn source_find_bar(editor_state: TodoEditorState) -> impl IntoElement {
                 .element_ref(&editor_state.find_input)
                 .flex_1()
                 .value(query)
-                .placeholder(t!("todo.find_placeholder"))
+                .placeholder(t!("snippet.find_placeholder"))
                 .auto_correct(false)
                 .on_change(move |value: &str| query.set(value.to_string()))
                 .on_submit(move |_: &str| {
@@ -987,10 +1356,10 @@ fn source_find_bar(editor_state: TodoEditorState) -> impl IntoElement {
             let label = if q.is_empty() {
                 String::new()
             } else if res.count == 0 {
-                t!("todo.find_none")
+                t!("snippet.find_none")
             } else {
                 t!(
-                    "todo.find_matches",
+                    "snippet.find_matches",
                     current = res.current.map_or(1, |c| c + 1),
                     total = res.count
                 )
@@ -1049,30 +1418,32 @@ fn small_pill_button(
 }
 
 /// 编辑主体：根据 `source_mode` 在 `RichEditor` 与 Markdown `Editor` 间切换。
-fn editor_canvas(editor_state: TodoEditorState) -> impl IntoElement {
+fn editor_canvas(editor_state: SnippetEditorState) -> impl IntoElement {
     view()
-        .test_id("todo-body")
+        .test_id("snippet-body")
         .flex_1()
         .flex_col()
         .overflow_hidden()
         .child(dynamic(move || {
             if editor_state.source_mode.get() {
+                let _skey = editor_state.source_key.get();
                 let text_sig = editor_state.markdown_text;
                 let dirty_sig = editor_state.confirm_discard;
                 let find_query = editor_state.find_query;
                 let find_open = editor_state.find_open;
                 let find_result = editor_state.find_result;
+                let change_st = editor_state.clone();
                 let focus_st = editor_state.clone();
 
                 return editor()
                     .component_ref(&editor_state.source_ref)
                     .language(Some(SharedString::from("markdown")))
                     .default_value(Some(SharedString::from(text_sig.get_untracked())))
-                    .placeholder(Some(SharedString::from(t!("todo.placeholder"))))
+                    .placeholder(Some(SharedString::from(t!("snippet.placeholder"))))
                     .soft_wrap(true)
                     .line_numbers(true)
                     .folding(false)
-                    .auto_focus(true)
+                    .auto_focus(false)
                     .font_size(px(13.0))
                     .line_height(px(21.0))
                     .search(move || {
@@ -1086,8 +1457,10 @@ fn editor_canvas(editor_state: TodoEditorState) -> impl IntoElement {
                     })
                     .styles(source_editor_styles())
                     .on_change(move |value: &SharedString| {
-                        text_sig.set(value.to_string());
+                        let s = value.to_string();
+                        text_sig.set(s.clone());
                         dirty_sig.set(false);
+                        change_st.update_placeholder_from_tail(&s);
                     })
                     .on_focus(move || focus_st.bump_focus_gen())
                     .on_search_change(move |res: &EditorSearchResult| {
@@ -1110,8 +1483,8 @@ fn editor_canvas(editor_state: TodoEditorState) -> impl IntoElement {
             rich_editor()
                 .component_ref(&editor_state.rich_ref)
                 .editor(Some(session))
-                .placeholder(Some(SharedString::from(t!("todo.placeholder"))))
-                .auto_focus(true)
+                .placeholder(Some(SharedString::from(t!("snippet.placeholder"))))
+                .auto_focus(false)
                 .classes(rich_editor_classes())
                 .bubble_menu(bubble_menu_view(editor_state.clone()))
                 .on_change(move |_change: &RichEditorChange| {
@@ -1133,7 +1506,7 @@ fn editor_canvas(editor_state: TodoEditorState) -> impl IntoElement {
 }
 
 fn editor_footer(
-    editor_state: TodoEditorState,
+    editor_state: SnippetEditorState,
     on_cancel: impl Fn() + Clone + 'static,
     on_discard: impl Fn() + Clone + 'static,
     on_save: impl Fn() + Clone + 'static,
@@ -1154,7 +1527,7 @@ fn editor_footer(
                 .border_1()
                 .border_color(theme::danger().opacity(0.35))
                 .child(
-                    text(t!("todo.discard_prompt"))
+                    text(t!("snippet.discard_prompt"))
                         .text_size(px(12.0))
                         .text_color(theme::danger()),
                 )
@@ -1162,13 +1535,23 @@ fn editor_footer(
                     view()
                         .flex_row()
                         .gap_2()
-                        .child(footer_button(t!("todo.keep_editing"), false, false, move || {
-                            keep_sig.set(false);
-                            keep_st.focus_editor();
-                        }))
-                        .child(footer_button(t!("todo.discard"), false, true, move || {
-                            discard();
-                        })),
+                        .child(footer_button(
+                            t!("snippet.keep_editing"),
+                            false,
+                            false,
+                            move || {
+                                keep_sig.set(false);
+                                keep_st.focus_editor();
+                            },
+                        ))
+                        .child(footer_button(
+                            t!("snippet.discard"),
+                            false,
+                            true,
+                            move || {
+                                discard();
+                            },
+                        )),
                 )
                 .into_element();
         }
@@ -1179,12 +1562,18 @@ fn editor_footer(
             .flex_row()
             .justify_end()
             .gap_2()
-            .child(footer_button(t!("editor.cancel"), false, false, move || {
-                cancel()
-            }))
-            .child(footer_button(t!("snippet.save"), true, false, move || {
-                save()
-            }))
+            .child(footer_button(
+                t!("editor.cancel"),
+                false,
+                false,
+                move || cancel(),
+            ))
+            .child(footer_button(
+                t!("snippet.save"),
+                true,
+                false,
+                move || save(),
+            ))
             .into_element()
     })
 }
@@ -1220,28 +1609,8 @@ fn footer_button(
 }
 
 // ---------------------------------------------------------------------------
-// Preview components (TextView)
+// Preview component (TextView)
 // ---------------------------------------------------------------------------
-
-/// Todos 右侧预览区：完整 CommonMark + GFM 渲染，含代码高亮与一键复制、本地图片与安全外链。
-pub fn todo_markdown_preview(content: String) -> impl IntoElement {
-    let mut opts = MarkdownOptions::default();
-    opts.math = false;
-    opts.html = false;
-    opts.alerts = true;
-
-    text_view()
-        .markdown(Some(SharedString::from(content)))
-        .options(opts)
-        .selectable(true)
-        .links(TextViewLinks::Report)
-        .on_link_press(|ev: &TextViewLinkPressEvent| open_safe_url(ev.url.as_str()))
-        .code_block_actions(vec![
-            TextViewCodeAction::new("copy").with_label(t!("action.copy")),
-        ])
-        .render_image(|img: &Image| render_local_image_box(img.src.as_str()))
-        .styles(preview_text_view_styles())
-}
 
 /// Snippets 右侧预览区：完整 Markdown 渲染，同时展开并高亮 `{date}` / `{time}` 等占位符。
 pub fn snippet_markdown_preview(content: String) -> impl IntoElement {
@@ -1420,7 +1789,9 @@ fn rich_editor_classes() -> RichEditorClasses {
 
 fn preview_text_view_styles() -> TextViewStyles {
     let mut styles = TextViewStyles::default();
-    styles.root = Some(part_style(|s| s.text_size(px(14.0)).text_color(theme::fg()).gap_2()));
+    styles.root = Some(part_style(|s| {
+        s.text_size(px(14.0)).text_color(theme::fg()).gap_2()
+    }));
     styles.paragraph = Some(part_style(|s| s.text_size(px(14.0)).text_color(theme::fg())));
     styles.heading1 = Some(part_style(|s| {
         s.text_size(px(20.0))
@@ -1475,7 +1846,9 @@ fn preview_text_view_styles() -> TextViewStyles {
     styles.link = Some(part_style(|s| s.text_color(theme::primary()).underline()));
     styles.rule = Some(part_style(|s| s.border_t_color(theme::border())));
     styles.table_head = Some(part_style(|s| s.bg(theme::glass_surface())));
-    styles.table_cell = Some(part_style(|s| s.border_color(theme::border()).text_size(px(13.0))));
+    styles.table_cell = Some(part_style(|s| {
+        s.border_color(theme::border()).text_size(px(13.0))
+    }));
     styles.table_header_cell = Some(part_style(|s| {
         s.font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::fg())
@@ -1502,113 +1875,12 @@ fn source_editor_styles() -> EditorStyles {
 }
 
 // ---------------------------------------------------------------------------
-// Todo Markdown text & local image helpers
+// Snippet local image helpers
 // ---------------------------------------------------------------------------
 
-/// 列表行标题：正文第一行的纯文本，去掉块级和行内 Markdown 标记后截断。
-pub fn todo_row_title(body: &str) -> String {
-    let line = body
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    let line = strip_heading_prefix(line);
-    let line = strip_list_prefix(line);
-    let plain = strip_inline(line);
-    let mut chars = plain.trim().chars();
-    let head: String = chars.by_ref().take(80).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
-
-fn strip_heading_prefix(line: &str) -> &str {
-    let hashes = line.bytes().take_while(|&b| b == b'#').count();
-    if (1..=6).contains(&hashes) {
-        if let Some(rest) = line[hashes..].strip_prefix(' ') {
-            return rest.trim_start();
-        }
-    }
-    line
-}
-
-fn strip_list_prefix(line: &str) -> &str {
-    let line = line.strip_prefix("> ").unwrap_or(line);
-    let line = line
-        .strip_prefix("- [ ] ")
-        .or_else(|| line.strip_prefix("- [x] "))
-        .or_else(|| line.strip_prefix("- [X] "))
-        .or_else(|| line.strip_prefix("* [ ] "))
-        .or_else(|| line.strip_prefix("* [x] "))
-        .or_else(|| line.strip_prefix("* [X] "))
-        .or_else(|| line.strip_prefix("- "))
-        .or_else(|| line.strip_prefix("* "))
-        .or_else(|| line.strip_prefix("+ "))
-        .unwrap_or(line);
-    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits > 0 {
-        let rest = &line[digits..];
-        if let Some(after) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
-            return after;
-        }
-    }
-    line
-}
-
-/// 去掉行内 Markdown 标记（列表单行标题用）。
-pub fn strip_inline(text: &str) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '*' | '`' | '~' => {}
-            '!' if chars.peek() == Some(&'[') => {
-                // `![alt](url)` 取 alt 文本
-                chars.next();
-                let mut label = String::new();
-                for c in chars.by_ref() {
-                    if c == ']' {
-                        break;
-                    }
-                    label.push(c);
-                }
-                out.push_str(&label);
-                if chars.peek() == Some(&'(') {
-                    for c in chars.by_ref() {
-                        if c == ')' {
-                            break;
-                        }
-                    }
-                }
-            }
-            '[' => {
-                let mut label = String::new();
-                for c in chars.by_ref() {
-                    if c == ']' {
-                        break;
-                    }
-                    label.push(c);
-                }
-                out.push_str(&label);
-                if chars.peek() == Some(&'(') {
-                    for c in chars.by_ref() {
-                        if c == ')' {
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// 仅接受 `todo-images/<filename>` 相对路径，防路径穿越且不加载任何远程图片。
+/// 仅接受 `snippet-images/<filename>` 相对路径，防路径穿越且不加载任何远程图片。
 pub fn resolve_local_image(src: &str) -> Option<String> {
-    let filename = src.trim().strip_prefix("todo-images/")?;
+    let filename = src.trim().strip_prefix("snippet-images/")?;
     if filename.is_empty()
         || filename.contains('/')
         || filename.contains('\\')
@@ -1617,7 +1889,7 @@ pub fn resolve_local_image(src: &str) -> Option<String> {
         return None;
     }
     crate::history::data_directory().map(|dir| {
-        dir.join("todo-images")
+        dir.join("snippet-images")
             .join(filename)
             .to_string_lossy()
             .to_string()
@@ -1625,8 +1897,8 @@ pub fn resolve_local_image(src: &str) -> Option<String> {
 }
 
 /// 把粘贴进来的图片存到数据目录，返回正文里引用的相对路径。
-pub fn save_todo_image_bytes(data: &Path, mime: &str, bytes: &[u8]) -> Option<String> {
-    let dir = data.join("todo-images");
+pub fn save_snippet_image_bytes(data: &Path, mime: &str, bytes: &[u8]) -> Option<String> {
+    let dir = data.join("snippet-images");
     std::fs::create_dir_all(&dir).ok()?;
     let ext = match mime {
         "image/jpeg" => "jpg",
@@ -1636,11 +1908,11 @@ pub fn save_todo_image_bytes(data: &Path, mime: &str, bytes: &[u8]) -> Option<St
     };
     let name = format!("{}.{ext}", podnook_core::hash_bytes(bytes));
     std::fs::write(dir.join(&name), bytes).ok()?;
-    Some(format!("todo-images/{name}"))
+    Some(format!("snippet-images/{name}"))
 }
 
-/// 正文里引用的本地图片（只认 `todo-images/` 下的相对路径）。
-pub fn todo_image_refs(body: &str) -> Vec<String> {
+/// 正文里引用的本地图片（只认 `snippet-images/` 下的相对路径）。
+pub fn snippet_image_refs(body: &str) -> Vec<String> {
     let mut refs = Vec::new();
     for line in body.lines() {
         let mut cursor = line;
@@ -1650,7 +1922,7 @@ pub fn todo_image_refs(body: &str) -> Vec<String> {
                 break;
             };
             let path = rest[..end].trim();
-            if path.starts_with("todo-images/") {
+            if path.starts_with("snippet-images/") {
                 refs.push(path.to_string());
             }
             cursor = &rest[end + 1..];
@@ -1659,33 +1931,33 @@ pub fn todo_image_refs(body: &str) -> Vec<String> {
     refs
 }
 
-/// 富文本复制时把图片的相对路径换成本地绝对路径，粘到别的应用里还能找到文件。
+/// 富文本复制/粘贴时把图片的相对路径换成本地绝对路径，粘到别的应用里还能找到文件。
 pub fn absolute_image_paths(body: &str) -> String {
     let Some(dir) = crate::history::data_directory() else {
         return body.to_string();
     };
-    let base = format!("file://{}", dir.join("todo-images").display()).replace(' ', "%20");
-    body.replace("](todo-images/", &format!("]({base}/"))
+    let base = format!("file://{}", dir.join("snippet-images").display()).replace(' ', "%20");
+    body.replace("](snippet-images/", &format!("]({base}/"))
 }
 
-/// 删掉不再被正文引用的图片；内容相同的图片共用文件，其他待办还在用时保留。
-pub fn cleanup_todo_images(store: &Store, old: &str, new: &str) {
+/// 删掉不再被正文引用的图片；内容相同的图片共用文件，其他片段还在用时保留。
+pub fn cleanup_snippet_images(store: &Store, old: &str, new: &str) {
     let Some(dir) = crate::history::data_directory() else {
         return;
     };
-    cleanup_todo_images_in(&dir, store, old, new);
+    cleanup_snippet_images_in(&dir, store, old, new);
 }
 
-pub fn cleanup_todo_images_in(data: &Path, store: &Store, old: &str, new: &str) {
-    let mut keep = todo_image_refs(new);
+pub fn cleanup_snippet_images_in(data: &Path, store: &Store, old: &str, new: &str) {
+    let mut keep = snippet_image_refs(new);
     keep.extend(
         store
-            .list_todos()
+            .list_snippets()
             .unwrap_or_default()
             .iter()
-            .flat_map(|todo| todo_image_refs(&todo.title)),
+            .flat_map(|snippet| snippet_image_refs(&snippet.content)),
     );
-    for path in todo_image_refs(old) {
+    for path in snippet_image_refs(old) {
         if !keep.contains(&path) {
             let _ = std::fs::remove_file(data.join(&path));
         }
@@ -1697,22 +1969,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn todo_row_title_strips_all_headings_and_lists() {
-        assert_eq!(todo_row_title("#### Heading 4"), "Heading 4");
-        assert_eq!(todo_row_title("###### Heading 6"), "Heading 6");
-        assert_eq!(todo_row_title("- [ ] Buy **milk**"), "Buy milk");
-        assert_eq!(todo_row_title("- [x] Done `task`"), "Done task");
-        assert_eq!(todo_row_title("1. First [item](https://example.com)"), "First item");
-        assert_eq!(todo_row_title("> Quoted note"), "Quoted note");
-    }
-
-    #[test]
     fn resolve_local_image_rejects_remote_and_traversal() {
         assert!(resolve_local_image("https://example.com/a.png").is_none());
         assert!(resolve_local_image("http://example.com/a.png").is_none());
-        assert!(resolve_local_image("todo-images/../secret.png").is_none());
-        assert!(resolve_local_image("todo-images/sub/a.png").is_none());
-        assert!(resolve_local_image("todo-images/").is_none());
+        assert!(resolve_local_image("snippet-images/../secret.png").is_none());
+        assert!(resolve_local_image("snippet-images/sub/a.png").is_none());
+        assert!(resolve_local_image("snippet-images/").is_none());
     }
 
     #[test]
@@ -1729,11 +1991,12 @@ mod tests {
     }
 
     #[test]
-    fn todo_image_refs_finds_multiple_refs_on_same_line() {
-        let body = "![](todo-images/a.png) and ![](todo-images/b.jpg) and ![](https://x.com/c.png)";
+    fn snippet_image_refs_finds_multiple_refs_on_same_line() {
+        let body =
+            "![](snippet-images/a.png) and ![](snippet-images/b.jpg) and ![](https://x.com/c.png)";
         assert_eq!(
-            todo_image_refs(body),
-            vec!["todo-images/a.png", "todo-images/b.jpg"]
+            snippet_image_refs(body),
+            vec!["snippet-images/a.png", "snippet-images/b.jpg"]
         );
     }
 
@@ -1765,7 +2028,11 @@ mod tests {
         let session = build_session("");
         type_chars(&session, "`code`");
         let md = serialize_doc(session.state().doc());
-        assert_eq!(md.trim(), "`code`", "inline code must serialize without escaping");
+        assert_eq!(
+            md.trim(),
+            "`code`",
+            "inline code must serialize without escaping"
+        );
 
         let session = build_session("");
         type_chars(&session, "**bold**");
