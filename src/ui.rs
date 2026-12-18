@@ -1394,7 +1394,7 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     // 面板自己的那份：设置窗口没开、主窗口不是 key 时也能用。
     // ⌘S：历史里把选中条目存成片段。
     let save_state = state.clone();
-    on_key("mod+s", move |_| {
+    on_key_with("mod+s", always(), move |_| {
         if save_state.edit_clip.get().is_some() {
             save_clip_editor(&save_state);
         } else if save_state.source.get() == Source::History {
@@ -1406,7 +1406,7 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     });
 
     let cycle = state.clone();
-    on_key("shift+tab", move |_| {
+    on_key_with("shift+tab", always(), move |_| {
         if cycle.edit_clip.get().is_some() {
             return;
         }
@@ -1415,9 +1415,13 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
     });
 
     let source_1 = state.clone();
-    on_key("mod+1", move |_| switch_source(&source_1, Source::History));
+    on_key_with("mod+1", always(), move |_| {
+        switch_source(&source_1, Source::History)
+    });
     let source_2 = state.clone();
-    on_key("mod+2", move |_| switch_source(&source_2, Source::Snippets));
+    on_key_with("mod+2", always(), move |_| {
+        switch_source(&source_2, Source::Snippets)
+    });
 }
 
 fn switch_source(state: &State, source: Source) {
@@ -1890,13 +1894,13 @@ fn activate_selected(state: &State, store: Option<&Store>, paste: bool, plain: b
                             .unwrap_or_default()
                     };
                     if formats.is_empty() {
-                        set_clipboard(text.clone());
+                        let _ = set_clipboard_text(text.clone());
                     } else {
                         crate::clipboard::write_text_formats(text, &formats);
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
-                set_clipboard(text.clone());
+                let _ = set_clipboard_text(text.clone());
                 true
             }
             None => false,
@@ -2020,14 +2024,14 @@ fn activate_snippet(state: &State, store: Option<&Store>, paste: bool, plain: bo
     let text = crate::snippet_text::expand(&snippet.content);
     #[cfg(target_os = "macos")]
     if plain {
-        set_clipboard(text.clone());
+        let _ = set_clipboard_text(text.clone());
     } else {
         // 片段按 Markdown 写：粘出富文本，⇧↵ 粘源码。
         let html = ::markdown::to_html(&absolute_image_paths(&text)).into_bytes();
         crate::clipboard::write_text_formats(&text, &[("public.html".into(), html)]);
     }
     #[cfg(not(target_os = "macos"))]
-    set_clipboard(text.clone());
+    let _ = set_clipboard_text(text.clone());
 
     let auto_paste = store
         .map(|store| crate::settings::read_bool(store, SETTING_AUTO_PASTE, true))

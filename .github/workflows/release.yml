@@ -20,9 +20,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install NSH v0.5.0
+      - name: Install NSH v0.10.0
         env:
-          NSH_VERSION: v0.5.0
+          NSH_VERSION: v0.10.0
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"

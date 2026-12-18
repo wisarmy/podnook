@@ -33,6 +33,7 @@
     "focusable": true
   },
   "capabilities": {
+    "application": true,
     "windows": true,
     "statusBar": true,
     "clipboard": true

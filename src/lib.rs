@@ -60,8 +60,15 @@ pub fn App() -> impl IntoElement {
         refresh_titles();
     });
 
-    // 宿主窗口只负责让引擎跑起来，马上藏起来；界面只在面板窗口里渲染一份。
-    set_timeout(Duration::from_millis(0), || main_window().hide());
+    // 宿主窗口只负责让引擎跑起来，马上藏起来并把键盘焦点交给面板窗口。
+    set_timeout(Duration::from_millis(0), || {
+        main_window().hide();
+        PANEL.with(|panel| {
+            if let Some(window) = panel.borrow().as_ref() {
+                window.focus();
+            }
+        });
+    });
     view()
 }
 

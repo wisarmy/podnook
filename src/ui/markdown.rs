@@ -25,9 +25,9 @@ use nsh_base::rich_editor::view::{
 };
 use nsh_base::text_view::{
     CustomNode, Image, MarkdownExtension, MarkdownOptions, PartStyle, TextViewCodeAction,
-    TextViewLinkPressEvent, TextViewLinks, TextViewStyles, text_view,
+    TextViewImageContext, TextViewLinkPressEvent, TextViewLinks, TextViewStyles, text_view,
 };
-use nsh_core::element::{Style, StyleRefinement, open_url};
+use nsh_core::element::{InContext, Style, StyleRefinement, open_url};
 use nsh_core::prelude::*;
 use podnook_core::Snippet;
 use podnook_core::db::Store;
@@ -1634,7 +1634,9 @@ pub fn snippet_markdown_preview(content: String) -> impl IntoElement {
         .code_block_actions(vec![
             TextViewCodeAction::new("copy").with_label(t!("action.copy")),
         ])
-        .render_image(|img: &Image| render_local_image_box(img.src.as_str()))
+        .render_image(|InContext(img, _): &InContext<Image, TextViewImageContext>| {
+            render_local_image_box(img.src.as_str())
+        })
         .render_custom(|node: &CustomNode| {
             let expanded: String = crate::snippet_text::render(node.text.as_str())
                 .into_iter()
@@ -1773,11 +1775,17 @@ fn rich_editor_classes() -> RichEditorClasses {
     classes.placeholder = Some(SharedString::from(
         "text-[#8A8178] dark:text-[#9B948A]",
     ));
-    classes.list_marker = Some(SharedString::from(
+    classes.bullet_marker = Some(SharedString::from(
+        "text-[#8A8178] dark:text-[#9B948A]",
+    ));
+    classes.ordered_marker = Some(SharedString::from(
         "text-[#8A8178] dark:text-[#9B948A]",
     ));
     classes.task_checkbox = Some(SharedString::from(
         "mt-1 w-4 h-4 rounded border border-[#E7E0D7] dark:border-[#322F2B] bg-[#FFFFFF] dark:bg-[#242321] checked:bg-[#C4703A] checked:border-[#C4703A] dark:checked:bg-[#D98A55] dark:checked:border-[#D98A55]",
+    ));
+    classes.task_checkmark = Some(SharedString::from(
+        "text-[#FFFFFF] dark:text-[#1A1512]",
     ));
     classes.selected_cell = Some(SharedString::from(
         "bg-[#C4703A]/15 dark:bg-[#D98A55]/20",

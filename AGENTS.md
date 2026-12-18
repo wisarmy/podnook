@@ -34,7 +34,7 @@
 
 ## 项目约束
 
-- 纯 Rust + NSH v0.5.0；产品上下文和既有决策见 `CONTEXT.md`。
+- 纯 Rust + NSH v0.10.0；产品上下文和既有决策见 `CONTEXT.md`。
 - 界面文案中英双语，全部在 `locales/en.yml` 与 `locales/zh.yml`；`src/` 里不写死界面文本。
 - 数据只存本地，不联网。
 - 修改后运行 `cargo test -p podnook-core` 和 `nsh test`；安装用 `make install`。
