@@ -1,5 +1,6 @@
 //! 设置窗口的内容。
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use nsh_base::input;
@@ -68,18 +69,33 @@ impl SettingsState {
     }
 }
 
+thread_local! {
+    static VISIBLE: RefCell<Option<Signal<bool>>> = const { RefCell::new(None) };
+}
+
+/// 通知设置窗口可见性，隐藏期间停掉全部轮询定时器。
+pub fn set_settings_visible(visible: bool) {
+    VISIBLE.with(|slot| {
+        if let Some(sig) = *slot.borrow() {
+            sig.try_set(visible);
+        }
+    });
+}
+
 pub fn settings() -> impl IntoElement {
     let store = crate::history::init();
     let config = prefs::load(store.as_deref());
     let state = SettingsState::new(store, &config);
-    start_polling(&state);
+    let visible = signal(true);
+    VISIBLE.with(|slot| *slot.borrow_mut() = Some(visible));
+    start_polling(&state, visible);
     // Esc 收起设置而不是关窗：窗口与它的状态留着，下次打开直接复用。
     on_key("escape", |_| crate::hide_settings());
     dynamic(move || settings_ui(state.clone()))
 }
 
-/// 一次性的轮询与清理；不随语言重绘重复注册。
-fn start_polling(state: &SettingsState) {
+/// 按需轮询：热键录制定时器仅在录制中激活，辅助功能权限检查仅在设置窗口可见时激活。
+fn start_polling(state: &SettingsState, visible: Signal<bool>) {
     let store_for_poll = state.store.clone();
     let recording = state.recording;
     let hotkey = state.hotkey;
@@ -87,62 +103,72 @@ fn start_polling(state: &SettingsState) {
     let notice = state.notice;
     let trusted = state.trusted;
 
-    set_interval(std::time::Duration::from_millis(100), move || {
+    effect(move || {
         if !recording.get() {
             return;
         }
-        let Some(result) = crate::hotkey_recorder::take_result() else {
-            return;
-        };
-        recording.set(false);
-        match result {
-            Some(key) => {
-                let previous = hotkey.get();
-                let key_for_result = key.clone();
-                let previous_for_result = previous.clone();
-                let hotkey_signal = hotkey;
-                let success_signal = success;
-                let notice_signal = notice;
-                let store_for_result = store_for_poll.clone();
-                if !crate::register_hotkey_with(&key, move |ok| {
-                    if ok {
-                        hotkey_signal.set(key_for_result.clone());
-                        if let Some(store) = &store_for_result {
-                            prefs::write(store, SETTING_HOTKEY, &key_for_result);
+        let store_for_poll = store_for_poll.clone();
+        set_interval(std::time::Duration::from_millis(80), move || {
+            let Some(result) = crate::hotkey_recorder::take_result() else {
+                return;
+            };
+            recording.set(false);
+            match result {
+                Some(key) => {
+                    let previous = hotkey.get_untracked();
+                    let key_for_result = key.clone();
+                    let previous_for_result = previous.clone();
+                    let hotkey_signal = hotkey;
+                    let success_signal = success;
+                    let notice_signal = notice;
+                    let store_for_result = store_for_poll.clone();
+                    if !crate::register_hotkey_with(&key, move |ok| {
+                        if ok {
+                            hotkey_signal.set(key_for_result.clone());
+                            if let Some(store) = &store_for_result {
+                                prefs::write(store, SETTING_HOTKEY, &key_for_result);
+                            }
+                            success_signal.set(Some(key_for_result.clone()));
+                            let clear = success_signal;
+                            set_timeout(std::time::Duration::from_millis(1200), move || {
+                                clear.set(None)
+                            });
+                            show_notice(notice_signal, t!("notice.applied"));
+                        } else {
+                            hotkey_signal.set(previous_for_result.clone());
+                            crate::register_hotkey(&previous_for_result);
+                            success_signal.set(None);
                         }
-                        success_signal.set(Some(key_for_result.clone()));
-                        let clear = success_signal;
-                        set_timeout(std::time::Duration::from_millis(1200), move || {
-                            clear.set(None)
-                        });
-                        show_notice(notice_signal, t!("notice.applied"));
-                    } else {
-                        hotkey_signal.set(previous_for_result.clone());
-                        crate::register_hotkey(&previous_for_result);
-                        success_signal.set(None);
+                    }) {
+                        crate::register_hotkey(&previous);
+                        show_notice(notice, t!("notice.invalid_hotkey"));
                     }
-                }) {
-                    crate::register_hotkey(&previous);
-                    show_notice(notice, t!("notice.invalid_hotkey"));
+                }
+                None => {
+                    crate::register_hotkey(&hotkey.get_untracked());
+                    show_notice(notice, t!("notice.cancelled"));
                 }
             }
-            None => {
-                crate::register_hotkey(&hotkey.get());
-                show_notice(notice, t!("notice.cancelled"));
-            }
-        }
+        });
     });
 
-    // 系统设置里已授权后，这里自动刷新。
-    set_interval(std::time::Duration::from_millis(1000), move || {
-        let now = crate::paste::is_trusted();
-        if trusted.get() != now {
-            trusted.set(now);
+    // 仅在设置窗口可见时同步系统辅助功能权限状态；窗口隐藏后自动销毁定时器。
+    effect(move || {
+        if !visible.get() {
+            return;
         }
+        let sync_trust = move || {
+            let now = crate::paste::is_trusted();
+            if trusted.get_untracked() != now {
+                trusted.set(now);
+            }
+        };
+        set_timeout(std::time::Duration::from_millis(0), sync_trust);
+        set_interval(std::time::Duration::from_millis(1000), sync_trust);
     });
     cleanup(move || {
         crate::hotkey_recorder::cancel();
-        crate::register_hotkey(&hotkey.get());
+        crate::register_hotkey(&hotkey.get_untracked());
     });
 }
 

@@ -8,11 +8,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(not(target_os = "macos"))]
 use base64::Engine as _;
+#[cfg(not(target_os = "macos"))]
 use base64::engine::general_purpose::STANDARD as BASE64;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use nsh_base::input;
+use nsh_core::element::{LinkedSignal, linked_signal};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 use nsh_core::{
@@ -21,15 +24,15 @@ use nsh_core::{
 };
 use podnook_core::db::Store;
 use podnook_core::{
-    hash_text, now_secs, preview_for_text, Clip, ClipKind, Snippet, SETTING_AUTO_PASTE,
-    SETTING_PLAIN_PASTE,
+    hash_text, now_secs, preview_for_text, Clip, ClipKind, Snippet, UpdateTextError,
+    SETTING_AUTO_PASTE, SETTING_PLAIN_PASTE,
 };
 
 use crate::theme;
 
 mod markdown;
 mod settings;
-pub use settings::settings;
+pub use settings::{set_settings_visible, settings};
 use self::markdown::{SnippetEditorState, absolute_image_paths, cleanup_snippet_images};
 
 thread_local! {
@@ -37,6 +40,8 @@ thread_local! {
     static SEARCH: std::cell::RefCell<Option<ElementRef>> = const { std::cell::RefCell::new(None) };
     /// 面板的界面状态，用于呼出时重置搜索与选中项。
     static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
+    /// 面板当前是否可见：隐藏期间停掉后台轮询定时器。
+    static PANEL_VISIBLE: std::cell::RefCell<Option<Signal<bool>>> = const { std::cell::RefCell::new(None) };
     /// 历史列表的滚动容器：删掉最后一条时把滚动条真正拉回顶部。
     static SIDEBAR: std::cell::RefCell<Option<ElementRef>> = const { std::cell::RefCell::new(None) };
     /// 历史列表每一行的 ref：选中项变化时把它滚进视野。
@@ -46,14 +51,33 @@ thread_local! {
     static RESET_ON_SHOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// 通知主面板可见性，隐藏后自动停止历史版本号轮询。
+pub fn set_panel_visible(visible: bool) {
+    PANEL_VISIBLE.with(|slot| {
+        if let Some(sig) = *slot.borrow() {
+            sig.try_set(visible);
+        }
+    });
+}
+
 fn row_ref(id: i64) -> ElementRef {
     ROW_REFS.with(|refs| *refs.borrow_mut().entry(id).or_insert_with(element_ref))
 }
 
+fn set_selected(state: &State, id: Option<i64>) {
+    state.selected_hint.replace(id);
+    let resolved = match id {
+        Some(id) => Some(id),
+        None => state.rows.with_untracked(|rows| default_selection(rows)),
+    };
+    state.selected_hint.replace(resolved);
+    state.selected.set(resolved);
+}
+
 /// 选中某条并把它带进视野（Rolling 到起点对齐：首行即顶部）。
 fn select_and_reveal(state: &State, id: Option<i64>) {
-    state.selected.set(id);
-    if let Some(id) = id {
+    set_selected(state, id);
+    if let Some(id) = state.selected.get_untracked() {
         reveal_row(id);
     }
 }
@@ -85,19 +109,19 @@ pub fn reset_on_next_show() {
 /// 面板每次呼出：Esc 收起时清空搜索、回到最新一条；点别处消失则保留上次的选择。
 pub fn prepare_for_show() {
     let reset = RESET_ON_SHOW.with(|flag| flag.replace(false));
-    // ⌘⇧V 的语义是打开剪贴板历史：除非正在编辑片段，否则每次都回到历史。
+    let store = crate::history::init();
     STATE.with(|slot| {
         if let Some(state) = slot.borrow().as_ref() {
-            if !state.snippet_editor.is_open() && state.source.get() != Source::History {
+            if let Some(store) = store.as_deref() {
+                sync_if_stale(state, store);
+            }
+            // ⌘⇧V 的语义是打开剪贴板历史：除非正在编辑片段，否则每次都回到历史。
+            if !state.snippet_editor.is_open() && state.source.get_untracked() != Source::History {
                 switch_source(state, Source::History);
             }
-        }
-    });
-    STATE.with(|slot| {
-        if let Some(state) = slot.borrow().as_ref() {
             if reset {
                 state.query.set(String::new());
-                state.selected.set(None);
+                select_and_reveal(state, None);
             }
             state.actions_open.set(false);
             state.actions_mode.set(ActionMode::Main);
@@ -114,17 +138,19 @@ pub fn prepare_for_show() {
 
 #[derive(Clone)]
 struct State {
-    clips: Signal<Vec<Clip>>,
-    snippets: Signal<Vec<Snippet>>,
+    clips: Signal<Vec<Arc<Clip>>>,
+    snippets: Signal<Vec<Arc<Snippet>>>,
     source: Signal<Source>,
     edit_clip: Signal<Option<i64>>,
     edit_content: Signal<String>,
     snippet_editor: SnippetEditorState,
     query: Signal<String>,
     filter: Signal<Option<ClipKind>>,
-    selected: Signal<Option<i64>>,
+    selected: LinkedSignal<Option<i64>>,
+    selected_hint: Stored<Option<i64>>,
     flash: Signal<Option<String>>,
-    flash_until: Signal<i64>,
+    flash_seq: Stored<u64>,
+    last_gen: Stored<u64>,
     search: ElementRef,
     rows: Memo<Vec<Row>>,
     actions_open: Signal<bool>,
@@ -139,8 +165,8 @@ struct State {
 #[derive(Clone, PartialEq)]
 enum Row {
     Section(String),
-    Clip(Clip),
-    Snippet(Snippet),
+    Clip(Arc<Clip>),
+    Snippet(Arc<Snippet>),
 }
 
 /// 面板当前浏览的来源。
@@ -213,22 +239,43 @@ fn delete_ranges() -> Vec<(i64, String)> {
 
 /// 整个应用的骨架。
 pub fn shell() -> impl IntoElement {
-    let clips = signal(Vec::<Clip>::new());
-    let snippets = signal(Vec::<Snippet>::new());
+    let store = crate::history::init();
+    let (initial_clips, initial_snippets) = match store.as_deref() {
+        Some(store) => (load_clips(store), load_snippets(store)),
+        None => (Vec::new(), Vec::new()),
+    };
+    let initial_gen = crate::history::generation();
+
+    let clips = signal(initial_clips);
+    let snippets = signal(initial_snippets);
     let source = signal(Source::History);
     let query = signal(String::new());
     let filter = signal(None::<ClipKind>);
-    let selected = signal(None::<i64>);
     let flash = signal(None::<String>);
     let rows = computed(move || {
-        build_rows(
-            &clips.get(),
-            &snippets.get(),
-            source.get(),
-            &query.get(),
-            filter.get(),
-        )
+        let src = source.get();
+        let q = query.get();
+        let f = filter.get();
+        clips.with(|c| snippets.with(|s| build_rows(c, s, src, &q, f)))
     });
+    let selected_hint = stored(None::<i64>);
+    // 随列表增删、搜索与筛选自动派生有效选中项，同时允许方向键或点击覆盖。
+    let selected = linked_signal(move || {
+        rows.with(|rows| {
+            let ids = visible_ids(rows);
+            let next = match selected_hint.get() {
+                None => default_selection(rows),
+                Some(id) if !ids.contains(&id) => ids.first().copied(),
+                Some(id) => Some(id),
+            };
+            selected_hint.replace(next);
+            next
+        })
+    });
+
+    let panel_visible = signal(true);
+    PANEL_VISIBLE.with(|slot| *slot.borrow_mut() = Some(panel_visible));
+
     let search = element_ref();
     let actions_search = element_ref();
     let save_input = element_ref();
@@ -243,8 +290,10 @@ pub fn shell() -> impl IntoElement {
         query,
         filter,
         selected,
+        selected_hint,
         flash,
-        flash_until: signal(0i64),
+        flash_seq: stored(0u64),
+        last_gen: stored(initial_gen),
         search,
         rows,
         actions_open: signal(false),
@@ -257,59 +306,25 @@ pub fn shell() -> impl IntoElement {
     };
     STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
 
-    let store = crate::history::init();
-    if let Some(store) = &store {
-        reload(&state, store);
-    }
-
-    // 搜索、筛选、增删之后，保证选中的仍然是可见条目。
-    let sel = state.clone();
-    effect(move || {
-        let rows = sel.rows.get();
-        let ids = visible_ids(&rows);
-        let next = match sel.selected.get() {
-            // 呼出或首次加载：默认落在最新的未固定条目（Raycast 行为）。
-            None => default_selection(&rows),
-            Some(id) if !ids.contains(&id) => ids.first().copied(),
-            Some(id) => Some(id),
-        };
-        if next != sel.selected.get() {
-            select_and_reveal(&sel, next);
-        }
-    });
-
-    // 操作列表过滤后，选中项不能越界。
-    let act = state.clone();
-    effect(move || {
-        let len = action_items(&act).len();
-        let selected = act.actions_selected.get();
-        if len == 0 {
-            if selected != 0 {
-                act.actions_selected.set(0);
-            }
-        } else if selected >= len {
-            act.actions_selected.set(len - 1);
-        }
-    });
-
-    // 捕获线程写库后递增 generation，这里按需重新查库。
+    // 仅在面板处于可见态时监听后台捕获线程的 generation 变化；面板收起后零定时器唤醒。
     let refresh = state.clone();
-    let flash_state = state.flash;
-    let flash_until = state.flash_until;
     let refresh_store = store.clone();
-    let last_gen = signal(crate::history::generation());
-    set_interval(Duration::from_millis(150), move || {
-        if flash_state.get().is_some() && now_secs() >= flash_until.get() {
-            flash_state.set(None);
-        }
-        let now = crate::history::generation();
-        if now == last_gen.get() {
+    effect(move || {
+        if !panel_visible.get() {
             return;
         }
-        last_gen.set(now);
-        if let Some(store) = &refresh_store {
-            reload(&refresh, store);
-        }
+        let Some(store) = refresh_store.clone() else {
+            return;
+        };
+        let state_now = refresh.clone();
+        let store_now = store.clone();
+        set_timeout(Duration::from_millis(0), move || {
+            sync_if_stale(&state_now, store_now.as_ref());
+        });
+        let state_tick = refresh.clone();
+        set_interval(Duration::from_millis(250), move || {
+            sync_if_stale(&state_tick, store.as_ref());
+        });
     });
 
     on_key("mod+,", |_| crate::open_settings());
@@ -374,7 +389,7 @@ fn snippet_form_view(state: State) -> impl IntoElement {
 }
 
 /// 进入剪贴板条目的编辑态：正文使用 `edit_content`。
-fn start_clip_editor(state: &State, clip: Clip) {
+fn start_clip_editor(state: &State, clip: &Clip) {
     state.snippet_editor.close();
     state.edit_clip.set(Some(clip.id));
     state.edit_content
@@ -399,9 +414,12 @@ fn save_clip_editor(state: &State) {
             crate::history::bump();
             reload(state, store.as_ref());
         }
-        Err(e) => {
-            log::error!("update clip: {e}");
+        Err(UpdateTextError::Empty | UpdateTextError::Duplicate(_)) => {
             flash(state, t!("editor.duplicate"));
+        }
+        Err(UpdateTextError::Db(e)) => {
+            log::error!("update clip: {e}");
+            flash(state, t!("flash.save_failed"));
         }
     }
 }
@@ -743,8 +761,8 @@ fn actions_overlay(state: State) -> impl IntoElement {
 }
 
 fn actions_overlay_inner(state: State) -> View {
-    let selected = state.actions_selected.get();
     let items = action_items(&state);
+    let selected = state.actions_selected.get().min(items.len().saturating_sub(1));
 
     let mut list = view().flex_col().p_2().overflow_hidden();
     if items.is_empty() {
@@ -911,29 +929,65 @@ fn action_row(state: State, item: ActionItem, selected: bool) -> View {
 
 // ---------------------------------------------------------------- 数据
 
-fn reload(state: &State, store: &Store) {
+fn load_clips(store: &Store) -> Vec<Arc<Clip>> {
     match store.list(1000) {
-        Ok(clips) => state.clips.set(clips),
-        Err(e) => log::error!("list history: {e}"),
+        Ok(clips) => clips.into_iter().map(Arc::new).collect(),
+        Err(e) => {
+            log::error!("list history: {e}");
+            Vec::new()
+        }
     }
+}
+
+fn load_snippets(store: &Store) -> Vec<Arc<Snippet>> {
     match store.list_snippets() {
-        Ok(snippets) => state.snippets.set(snippets),
-        Err(e) => log::error!("list snippets: {e}"),
+        Ok(snippets) => snippets.into_iter().map(Arc::new).collect(),
+        Err(e) => {
+            log::error!("list snippets: {e}");
+            Vec::new()
+        }
     }
 }
 
-fn selected_clip(state: &State) -> Option<Clip> {
-    let id = state.selected.get()?;
-    state.clips.get().into_iter().find(|clip| clip.id == id)
+fn sync_if_stale(state: &State, store: &Store) {
+    let now = crate::history::generation();
+    if now != state.last_gen.get() {
+        reload(state, store);
+    }
 }
 
-fn selected_snippet(state: &State) -> Option<Snippet> {
+fn reload(state: &State, store: &Store) {
+    let clips = load_clips(store);
+    let snippets = load_snippets(store);
+    state.last_gen.replace(crate::history::generation());
+    ROW_REFS.with(|refs| {
+        let mut live = std::collections::HashSet::with_capacity(clips.len() + snippets.len());
+        for clip in &clips {
+            live.insert(clip.id);
+        }
+        for snippet in &snippets {
+            live.insert(snippet.id);
+        }
+        refs.borrow_mut().retain(|id, _| live.contains(id));
+    });
+    batch(|| {
+        state.clips.set(clips);
+        state.snippets.set(snippets);
+    });
+}
+
+fn selected_clip(state: &State) -> Option<Arc<Clip>> {
+    let id = state.selected.get()?;
+    state
+        .clips
+        .with(|clips| clips.iter().find(|clip| clip.id == id).cloned())
+}
+
+fn selected_snippet(state: &State) -> Option<Arc<Snippet>> {
     let id = state.selected.get()?;
     state
         .snippets
-        .get()
-        .into_iter()
-        .find(|snippet| snippet.id == id)
+        .with(|snippets| snippets.iter().find(|snippet| snippet.id == id).cloned())
 }
 
 fn visible_ids(rows: &[Row]) -> Vec<i64> {
@@ -966,21 +1020,79 @@ fn default_selection(rows: &[Row]) -> Option<i64> {
     first
 }
 
+/// 预处理后的大小写无关搜索词：纯 ASCII 与无大小写脚本（中文/数字）均走零分配快速路径。
+struct SearchNeedle {
+    lower: String,
+    is_ascii: bool,
+    has_case: bool,
+}
+
+impl SearchNeedle {
+    fn new(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_lowercase();
+        let is_ascii = lower.is_ascii();
+        let has_case = lower.chars().any(|c| c.is_lowercase() || c.is_uppercase());
+        Self {
+            lower,
+            is_ascii,
+            has_case,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lower.is_empty()
+    }
+
+    fn matches(&self, haystack: &str) -> bool {
+        if self.lower.is_empty() {
+            return true;
+        }
+        if self.is_ascii {
+            let needle = self.lower.as_bytes();
+            let hay = haystack.as_bytes();
+            if needle.len() > hay.len() {
+                return false;
+            }
+            let first = needle[0];
+            let upper = first.to_ascii_uppercase();
+            let end = hay.len() - needle.len();
+            let mut i = 0;
+            while i <= end {
+                let b = hay[i];
+                if (b == first || b == upper) && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        }
+        if !self.has_case {
+            return haystack.contains(&self.lower);
+        }
+        if haystack.is_ascii() {
+            return false;
+        }
+        haystack.to_lowercase().contains(&self.lower)
+    }
+}
+
 fn build_rows(
-    clips: &[Clip],
-    snippets: &[Snippet],
+    clips: &[Arc<Clip>],
+    snippets: &[Arc<Snippet>],
     source: Source,
     query: &str,
     filter: Option<ClipKind>,
 ) -> Vec<Row> {
-    let q = query.trim().to_lowercase();
+    let needle = SearchNeedle::new(query);
     if source == Source::Snippets {
-        let matched: Vec<Snippet> = snippets
+        let matched: Vec<Arc<Snippet>> = snippets
             .iter()
-            .filter(|snippet| q.is_empty() || snippet_matches(snippet, &q))
+            .filter(|snippet| needle.is_empty() || snippet_matches(snippet, &needle))
             .cloned()
             .collect();
-        let (pinned, rest): (Vec<Snippet>, Vec<Snippet>) =
+        let (pinned, rest): (Vec<Arc<Snippet>>, Vec<Arc<Snippet>>) =
             matched.into_iter().partition(|snippet| snippet.pinned);
         let mut rows = Vec::new();
         if !pinned.is_empty() {
@@ -1002,15 +1114,15 @@ fn build_rows(
         if filter.is_some_and(|kind| kind != clip.kind) {
             continue;
         }
-        if !q.is_empty() && !matches_query(clip, &q) {
+        if !needle.is_empty() && !matches_query(clip, &needle) {
             continue;
         }
         if clip.pinned {
-            pinned.push(clip.clone());
+            pinned.push(Arc::clone(clip));
         } else if local_date(clip.last_copied_at) == Some(today) {
-            today_rows.push(clip.clone());
+            today_rows.push(Arc::clone(clip));
         } else {
-            older.push(clip.clone());
+            older.push(Arc::clone(clip));
         }
     }
 
@@ -1021,13 +1133,13 @@ fn build_rows(
     rows
 }
 
-fn snippet_matches(snippet: &Snippet, q: &str) -> bool {
-    snippet.name.to_lowercase().contains(q)
-        || snippet.content.to_lowercase().contains(q)
-        || snippet.keyword.to_lowercase().contains(q)
+fn snippet_matches(snippet: &Snippet, needle: &SearchNeedle) -> bool {
+    needle.matches(&snippet.name)
+        || needle.matches(&snippet.keyword)
+        || needle.matches(&snippet.content)
 }
 
-fn push_group(rows: &mut Vec<Row>, label: String, group: Vec<Clip>) {
+fn push_group(rows: &mut Vec<Row>, label: String, group: Vec<Arc<Clip>>) {
     if group.is_empty() {
         return;
     }
@@ -1035,18 +1147,20 @@ fn push_group(rows: &mut Vec<Row>, label: String, group: Vec<Clip>) {
     rows.extend(group.into_iter().map(Row::Clip));
 }
 
-fn matches_query(clip: &Clip, q: &str) -> bool {
-    let mut hay = String::new();
-    if let Some(content) = &clip.content {
-        hay.push_str(content);
+fn matches_query(clip: &Clip, needle: &SearchNeedle) -> bool {
+    if needle.matches(&clip.preview) {
+        return true;
     }
-    hay.push_str(&clip.preview);
-    hay.push_str(&clip.file_uris.join(" "));
-    if let Some(app) = &clip.source_app {
-        hay.push_str(app);
+    if clip.source_app.as_deref().is_some_and(|app| needle.matches(app)) {
+        return true;
     }
-    hay.push_str(&kind_label(clip.kind));
-    hay.to_lowercase().contains(q)
+    if needle.matches(&kind_label(clip.kind)) {
+        return true;
+    }
+    if clip.file_uris.iter().any(|uri| needle.matches(uri)) {
+        return true;
+    }
+    clip.content.as_deref().is_some_and(|body| needle.matches(body))
 }
 
 fn local_date(secs: i64) -> Option<jiff::civil::Date> {
@@ -1270,7 +1384,8 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
                 save_now(&s);
             } else {
                 let items = action_items(&s);
-                if let Some(item) = items.get(s.actions_selected.get()).cloned() {
+                let index = s.actions_selected.get().min(items.len().saturating_sub(1));
+                if let Some(item) = items.get(index).cloned() {
                     let store = crate::history::init();
                     run_action(&s, store.as_deref(), item.kind);
                 }
@@ -1294,14 +1409,14 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
         if s.source.get() == Source::Snippets {
             if let Some(snippet) = selected_snippet(&s) {
                 s.actions_open.set(false);
-                start_snippet_editor(&s, Some(snippet), None);
+                start_snippet_editor(&s, Some(snippet.as_ref().clone()), None);
             }
             return;
         }
         if let Some(clip) = selected_clip(&s) {
             if matches!(clip.kind, ClipKind::Text | ClipKind::Link) {
                 s.actions_open.set(false);
-                start_clip_editor(&s, clip);
+                start_clip_editor(&s, &clip);
             }
         }
     });
@@ -1399,7 +1514,7 @@ fn bind_keys(state: &State, store: Option<Arc<Store>>) {
             save_clip_editor(&save_state);
         } else if save_state.source.get() == Source::History {
             let content = selected_clip(&save_state)
-                .and_then(|clip| clip.content)
+                .and_then(|clip| clip.content.clone())
                 .unwrap_or_default();
             start_snippet_editor(&save_state, None, Some(content));
         }
@@ -1431,11 +1546,13 @@ fn switch_source(state: &State, source: Source) {
     if state.snippet_editor.is_open() || state.edit_clip.get().is_some() {
         return;
     }
-    state.actions_open.set(false);
-    state.source.set(source);
-    state.query.set(String::new());
-    state.filter.set(None);
-    state.selected.set(None);
+    batch(|| {
+        state.selected_hint.replace(None);
+        state.actions_open.set(false);
+        state.source.set(source);
+        state.query.set(String::new());
+        state.filter.set(None);
+    });
 }
 
 fn enter_action_mode(state: &State, mode: ActionMode) {
@@ -1743,14 +1860,14 @@ fn run_action(state: &State, store: Option<&Store>, kind: ActionKind) {
             if state.source.get() == Source::Snippets {
                 if let Some(snippet) = selected_snippet(state) {
                     state.actions_open.set(false);
-                    start_snippet_editor(state, Some(snippet), None);
+                    start_snippet_editor(state, Some(snippet.as_ref().clone()), None);
                 }
                 return;
             }
             if let Some(clip) = selected_clip(state) {
                 if matches!(clip.kind, ClipKind::Text | ClipKind::Link) {
                     state.actions_open.set(false);
-                    start_clip_editor(state, clip);
+                    start_clip_editor(state, &clip);
                 }
             }
         }
@@ -1780,7 +1897,7 @@ fn run_action(state: &State, store: Option<&Store>, kind: ActionKind) {
         }
         ActionKind::SaveSnippet => {
             let content = selected_clip(state)
-                .and_then(|clip| clip.content)
+                .and_then(|clip| clip.content.clone())
                 .unwrap_or_default();
             close_actions(state);
             start_snippet_editor(state, None, Some(content));
@@ -1861,16 +1978,16 @@ fn cycle_filter(state: &State) {
 }
 
 fn move_selection(state: &State, delta: isize) {
-    let ids = visible_ids(&state.rows.get());
+    let ids = state.rows.with(|rows| visible_ids(rows));
     if ids.is_empty() {
-        state.selected.set(None);
+        set_selected(state, None);
         return;
     }
     let next = match state.selected.get().and_then(|id| ids.iter().position(|x| *x == id)) {
         Some(current) => (current as isize + delta).clamp(0, ids.len() as isize - 1) as usize,
         None => 0,
     };
-    state.selected.set(Some(ids[next]));
+    select_and_reveal(state, Some(ids[next]));
 }
 
 fn activate_selected(state: &State, store: Option<&Store>, paste: bool, plain: bool) {
@@ -1906,17 +2023,26 @@ fn activate_selected(state: &State, store: Option<&Store>, paste: bool, plain: b
             None => false,
         },
         ClipKind::Image => match &clip.image_path {
-            Some(path) => match std::fs::read(path) {
-                Ok(bytes) => {
-                    let data = format!("data:image/png;base64,{}", BASE64.encode(bytes));
-                    set_clipboard_image(data);
-                    true
+            Some(path) => {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::clipboard::write_image_file(path)
                 }
-                Err(e) => {
-                    log::error!("read image {path}: {e}");
-                    false
+                #[cfg(not(target_os = "macos"))]
+                {
+                    match std::fs::read(path) {
+                        Ok(bytes) => {
+                            let data = format!("data:image/png;base64,{}", BASE64.encode(bytes));
+                            set_clipboard_image(data);
+                            true
+                        }
+                        Err(e) => {
+                            log::error!("read image {path}: {e}");
+                            false
+                        }
+                    }
                 }
-            },
+            }
             None => false,
         },
         ClipKind::File => {
@@ -2006,8 +2132,11 @@ fn duplicate_snippet(state: &State, store: Option<&Store>) {
     };
     crate::history::bump();
     reload(state, store);
-    if let Some(copy) = state.snippets.get().into_iter().find(|item| item.id == id) {
-        start_snippet_editor(state, Some(copy), None);
+    let copy = state
+        .snippets
+        .with(|list| list.iter().find(|item| item.id == id).cloned());
+    if let Some(copy) = copy {
+        start_snippet_editor(state, Some(copy.as_ref().clone()), None);
     }
 }
 
@@ -2095,9 +2224,9 @@ fn delete_selected(state: &State, store: Option<&Store>) {
         cleanup_snippet_images(store, &snippet.content, "");
         crate::history::bump();
         reload(state, store);
-        let rows = state.rows.get();
-        let (next, jump_to_top) = selection_after_delete(&previous_rows, &rows, snippet.id);
-        state.selected.set(next);
+        let (next, jump_to_top) =
+            state.rows.with(|rows| selection_after_delete(&previous_rows, rows, snippet.id));
+        set_selected(state, next);
         if jump_to_top {
             if let Some(id) = next {
                 reveal_row(id);
@@ -2117,9 +2246,9 @@ fn delete_selected(state: &State, store: Option<&Store>) {
     }
     crate::history::bump();
     reload(state, store);
-    let rows = state.rows.get();
-    let (next, jump_to_top) = selection_after_delete(&previous_rows, &rows, clip.id);
-    state.selected.set(next);
+    let (next, jump_to_top) =
+        state.rows.with(|rows| selection_after_delete(&previous_rows, rows, clip.id));
+    set_selected(state, next);
     // 只有删掉最后一条、选中项跳到列表另一端时才滚动；其余删除不动滚动位置。
     if jump_to_top {
         scroll_sidebar_to_top();
@@ -2144,8 +2273,18 @@ fn selection_after_delete(
 }
 
 fn flash(state: &State, message: impl Into<String>) {
+    let seq = state.flash_seq.with(|s| {
+        *s += 1;
+        *s
+    });
     state.flash.set(Some(message.into()));
-    state.flash_until.set(now_secs() + 2);
+    let flash_sig = state.flash;
+    let seq_store = state.flash_seq;
+    set_timeout(Duration::from_millis(2000), move || {
+        if seq_store.try_with(|s| *s == seq).unwrap_or(false) {
+            flash_sig.try_set(None);
+        }
+    });
 }
 
 // ---------------------------------------------------------------- 顶栏
@@ -2323,7 +2462,7 @@ fn sidebar(state: State) -> impl IntoElement {
                                     }
                                 })
                                 .on_press(move |event: &PressEvent| {
-                                    selected.set(Some(id));
+                                    set_selected(&row_state, Some(id));
                                     if event.clicks >= 2 {
                                         if let Some(store) = crate::history::init() {
                                             let plain = prefer_plain(Some(store.as_ref()));
@@ -2334,7 +2473,7 @@ fn sidebar(state: State) -> impl IntoElement {
                                 .on_context_menu({
                                     let menu_state = state.clone();
                                     move |_event: &nsh_core::ContextMenuEvent| {
-                                        selected.set(Some(id));
+                                        set_selected(&menu_state, Some(id));
                                         enter_action_mode(&menu_state, ActionMode::Main);
                                     }
                                 })
@@ -2363,9 +2502,7 @@ fn sidebar(state: State) -> impl IntoElement {
                             let snippets = state.snippets;
                             let lookup = move |id: i64| {
                                 snippets
-                                    .get()
-                                    .into_iter()
-                                    .find(|candidate| candidate.id == id)
+                                    .with(|list| list.iter().find(|candidate| candidate.id == id).cloned())
                             };
                             view()
                                 .element_ref(&row_ref(id))
@@ -2384,7 +2521,7 @@ fn sidebar(state: State) -> impl IntoElement {
                                     }
                                 })
                                 .on_press(move |event: &PressEvent| {
-                                    selected.set(Some(id));
+                                    set_selected(&row_state, Some(id));
                                     if event.clicks >= 2 {
                                         if let Some(store) = crate::history::init() {
                                             let plain = prefer_plain(Some(store.as_ref()));
@@ -2395,7 +2532,7 @@ fn sidebar(state: State) -> impl IntoElement {
                                 .on_context_menu({
                                     let menu_state = state.clone();
                                     move |_event: &nsh_core::ContextMenuEvent| {
-                                        selected.set(Some(id));
+                                        set_selected(&menu_state, Some(id));
                                         enter_action_mode(&menu_state, ActionMode::Main);
                                     }
                                 })
@@ -2427,7 +2564,7 @@ fn sidebar(state: State) -> impl IntoElement {
                                                 .child(
                                                     text(move || {
                                                         lookup(id)
-                                                            .map(|current| current.name)
+                                                            .map(|current| current.name.clone())
                                                             .unwrap_or_default()
                                                     })
                                                     .truncate()
@@ -2443,7 +2580,7 @@ fn sidebar(state: State) -> impl IntoElement {
                                                 .child(
                                                     dynamic(move || {
                                                         let keyword = lookup(id)
-                                                            .map(|current| current.keyword)
+                                                            .map(|current| current.keyword.clone())
                                                             .unwrap_or_default();
                                                         if keyword.is_empty() {
                                                             return view().into_element();
@@ -2537,8 +2674,8 @@ fn preview_content(state: State) -> impl IntoElement {
                 .text_color(theme::muted_fg()),
         ),
         Some(clip) => root
-            .child(view().flex_1().p_6().child(preview_body(clip.clone())))
-            .child(information(clip)),
+            .child(view().flex_1().p_6().child(preview_body(&clip)))
+            .child(information(&clip)),
     }
 }
 
@@ -2576,7 +2713,7 @@ fn snippet_preview(state: State) -> impl IntoElement {
     root
 }
 
-fn preview_body(clip: Clip) -> impl IntoElement {
+fn preview_body(clip: &Clip) -> impl IntoElement {
     let mut body = view().flex_1().w_full();
     match clip.kind {
         ClipKind::Text | ClipKind::Link => {
@@ -2649,7 +2786,7 @@ fn preview_body(clip: Clip) -> impl IntoElement {
     body
 }
 
-fn information(clip: Clip) -> impl IntoElement {
+fn information(clip: &Clip) -> impl IntoElement {
     let source = clip
         .source_app
         .clone()
@@ -2762,10 +2899,10 @@ fn footer(state: State) -> impl IntoElement {
 
 fn footer_inner(state: State) -> impl IntoElement {
     let total = match state.source.get() {
-        Source::History => state.clips.get().len(),
-        Source::Snippets => state.snippets.get().len(),
+        Source::History => state.clips.with(|c| c.len()),
+        Source::Snippets => state.snippets.with(|s| s.len()),
     };
-    let visible = visible_ids(&state.rows.get()).len();
+    let visible = state.rows.with(|rows| visible_ids(rows).len());
     let count = if visible == total {
         total.to_string()
     } else {
@@ -2868,8 +3005,8 @@ fn actions_button(state: State) -> impl IntoElement {
 mod tests {
     use super::*;
 
-    fn clip(id: i64, pinned: bool) -> Clip {
-        Clip {
+    fn clip(id: i64, pinned: bool) -> Arc<Clip> {
+        Arc::new(Clip {
             id,
             kind: ClipKind::Text,
             content: Some("x".into()),
@@ -2888,7 +3025,7 @@ mod tests {
             last_copied_at: 0,
             pinned,
             copy_count: 1,
-        }
+        })
     }
 
     #[test]
@@ -2918,14 +3055,30 @@ mod tests {
     fn default_selection_is_empty_without_clips() {
         assert_eq!(default_selection(&[]), None);
     }
+
+    #[test]
+    fn search_needle_matches_ascii_cjk_and_mixed_unicode() {
+        let ascii = SearchNeedle::new("  PodNook  ");
+        assert!(ascii.matches("welcome to podnook v0.4"));
+        assert!(ascii.matches("\u{4e2d}\u{6587} PODNOOK \u{540e}\u{7f00}"));
+        assert!(!ascii.matches("podnoo"));
+
+        let cjk = SearchNeedle::new("\u{526a}\u{8d34}\u{677f}");
+        assert!(cjk.matches("macOS \u{526a}\u{8d34}\u{677f} history"));
+        assert!(!cjk.matches("clipboard history"));
+
+        let mixed = SearchNeedle::new("Rust \u{7247}\u{6bb5}");
+        assert!(mixed.matches("use RUST \u{7247}\u{6bb5} items"));
+        assert!(!mixed.matches("only ascii text"));
+    }
 }
 
 #[cfg(test)]
 mod delete_tests {
     use super::*;
 
-    fn clip(id: i64, pinned: bool) -> Clip {
-        Clip {
+    fn clip(id: i64, pinned: bool) -> Arc<Clip> {
+        Arc::new(Clip {
             id,
             kind: ClipKind::Text,
             content: Some("x".into()),
@@ -2944,7 +3097,7 @@ mod delete_tests {
             last_copied_at: 0,
             pinned,
             copy_count: 1,
-        }
+        })
     }
 
     fn rows(ids: &[(i64, bool)]) -> Vec<Row> {

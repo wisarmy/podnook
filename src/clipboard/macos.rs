@@ -44,27 +44,56 @@ pub fn change_count() -> i64 {
     autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount() as i64)
 }
 
-/// 读一次剪贴板；没有可记录内容（或带隐私标记）时返回 `None`。
+/// 读一次剪贴板；没有可记录内容、带隐私标记或命中忽略应用时返回 `None`。
 pub fn read_snapshot() -> Option<Snapshot> {
-    autoreleasepool(|_| read_snapshot_inner())
+    read_snapshot_filtered(|_| false)
 }
 
-fn read_snapshot_inner() -> Option<Snapshot> {
+/// 在解码剪贴板大图/文件前先按 `is_ignored` 过滤前台应用。
+pub fn read_snapshot_filtered(is_ignored: impl FnOnce(&str) -> bool) -> Option<Snapshot> {
+    autoreleasepool(|_| read_snapshot_inner(is_ignored))
+}
+
+fn has_private_marker(pasteboard: &NSPasteboard, top_types: &[String]) -> bool {
+    if top_types
+        .iter()
+        .any(|t| PRIVATE_TYPES.contains(&t.as_str()))
+    {
+        return true;
+    }
+    let Some(items) = pasteboard.pasteboardItems() else {
+        return false;
+    };
+    for item in items.iter() {
+        for ty in item.types().iter() {
+            let name = ty.to_string();
+            if PRIVATE_TYPES.contains(&name.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn read_snapshot_inner(is_ignored: impl FnOnce(&str) -> bool) -> Option<Snapshot> {
     let pasteboard = NSPasteboard::generalPasteboard();
     let types: Vec<String> = pasteboard
         .types()
         .map(|list| list.iter().map(|t| t.to_string()).collect())
         .unwrap_or_default();
 
-    if types
-        .iter()
-        .any(|t| PRIVATE_TYPES.contains(&t.as_str()))
-    {
+    if has_private_marker(&pasteboard, &types) {
         log::debug!("skip private pasteboard types: {types:?}");
         return None;
     }
 
     let (source_app, source_bundle) = frontmost_app();
+    if let Some(bundle) = source_bundle.as_deref() {
+        if is_ignored(bundle) {
+            log::debug!("skip ignored frontmost app {bundle}");
+            return None;
+        }
+    }
     let mut snapshot = Snapshot {
         source_app,
         source_bundle,
@@ -227,6 +256,36 @@ pub fn write_files(paths: &[String]) -> bool {
             return false;
         }
         let array = NSArray::from_retained_slice(&items);
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        pasteboard.writeObjects(&array)
+    })
+}
+
+/// 将本地 PNG 图片原样写回系统剪贴板，避免大图片 Base64 往返开销。
+pub fn write_image_file(path: &str) -> bool {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            log::error!("read image {path}: {e}");
+            return false;
+        }
+    };
+    write_png_bytes(&bytes)
+}
+
+pub fn write_png_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    autoreleasepool(|_| {
+        let data = NSData::with_bytes(bytes);
+        let item = NSPasteboardItem::new();
+        if !item.setData_forType(&data, pb_type_png()) {
+            return false;
+        }
+        let item = ProtocolObject::from_retained(item);
+        let array = NSArray::from_retained_slice(&[item]);
         let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
         pasteboard.writeObjects(&array)

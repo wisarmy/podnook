@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod db;
+pub use db::UpdateTextError;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -234,6 +235,14 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
 /// 文本内容的指纹。
 pub fn hash_text(text: &str) -> String {
     hash_bytes(text.as_bytes())
+}
+
+/// 图片原图路径对应的列表微缩略图路径。
+pub fn thumb_path_for(image_path: &str) -> String {
+    match image_path.strip_suffix(".png") {
+        Some(stem) => format!("{stem}.thumb.png"),
+        None => format!("{image_path}.thumb.png"),
+    }
 }
 
 #[cfg(test)]

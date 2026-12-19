@@ -6,15 +6,17 @@
 // M1 先把数据层 API 铺齐，界面在 M2 才消费；测试已覆盖这些入口。
 #![allow(dead_code)]
 
+use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::{
-    hash_bytes, hash_text, kind_for_text, preview_for_text, truncate_text, Clip, ClipKind, NewClip,
-    Snippet, Snapshot, IMAGE_LIMIT, RETENTION_COUNT, RETENTION_DAYS, SETTING_IGNORED_BUNDLES,
-    SETTING_RETENTION_COUNT, SETTING_RETENTION_DAYS, TEXT_LIMIT,
+    hash_bytes, hash_text, kind_for_text, preview_for_text, thumb_path_for, truncate_text, Clip,
+    ClipKind, NewClip, Snippet, Snapshot, IMAGE_LIMIT, RETENTION_COUNT, RETENTION_DAYS,
+    SETTING_IGNORED_BUNDLES, SETTING_RETENTION_COUNT, SETTING_RETENTION_DAYS, TEXT_LIMIT,
 };
 
 const SCHEMA: &str = r#"
@@ -78,12 +80,40 @@ pub struct Capture {
     pub upsert: Upsert,
 }
 
+/// 编辑历史文本条目的失败原因。
+#[derive(Debug)]
+pub enum UpdateTextError {
+    Empty,
+    Duplicate(i64),
+    Db(rusqlite::Error),
+}
+
+impl fmt::Display for UpdateTextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "clipboard content cannot be empty"),
+            Self::Duplicate(id) => write!(f, "clipboard content duplicates entry {id}"),
+            Self::Db(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for UpdateTextError {}
+
+impl From<rusqlite::Error> for UpdateTextError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Db(err)
+    }
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// 数据目录：`history.db` 与 `images/` 都在这里。
     dir: PathBuf,
     /// 下一次轮询要忽略的内容指纹（我们自己写回剪贴板的那一条）。
     self_write: Mutex<Option<String>>,
+    /// 内存缓存的忽略应用列表，设置更新时自动失效。
+    ignored_cache: Mutex<Option<Vec<String>>>,
 }
 
 /// 旧库升级：补上 `copy_count` 列并把已有条目计为复制过一次；清掉
@@ -133,6 +163,7 @@ impl Store {
             conn: Mutex::new(conn),
             dir: dir.to_path_buf(),
             self_write: Mutex::new(None),
+            ignored_cache: Mutex::new(None),
         })
     }
 
@@ -143,12 +174,14 @@ impl Store {
             rusqlite::Error::InvalidParameterName(format!("create data dir: {e}"))
         })?;
         let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             dir,
             self_write: Mutex::new(None),
+            ignored_cache: Mutex::new(None),
         })
     }
 
@@ -169,7 +202,7 @@ impl Store {
 
         // 用户选择忽略的来源 App，不记录。
         if let Some(bundle) = &snapshot.source_bundle {
-            if self.ignored_bundles()?.iter().any(|b| b == bundle) {
+            if self.is_bundle_ignored(bundle)? {
                 log::debug!("skip ignored app {bundle}");
                 return Ok(None);
             }
@@ -433,7 +466,7 @@ impl Store {
         conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
         drop(conn);
         if let Some(Some(path)) = image_path {
-            let _ = std::fs::remove_file(path);
+            remove_image_files(&path);
         }
         Ok(())
     }
@@ -451,12 +484,17 @@ impl Store {
 
     /// 写一条设置。
     pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
+        {
+            let conn = self.lock();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        if key == SETTING_IGNORED_BUNDLES {
+            *self.ignored_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         Ok(())
     }
 
@@ -483,20 +521,44 @@ impl Store {
         }
     }
 
-    /// 编辑文本/链接条目的内容，重新计算类型、预览、哈希与大小。
-    pub fn update_text(&self, id: i64, text: &str) -> rusqlite::Result<()> {
-        if text.trim().is_empty() {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "clipboard content cannot be empty".into(),
-            ));
+    /// 判断指定 bundle id 是否被忽略（命中内存缓存时免查 SQLite）。
+    pub fn is_bundle_ignored(&self, bundle: &str) -> rusqlite::Result<bool> {
+        {
+            let guard = self.ignored_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = guard.as_ref() {
+                return Ok(list.iter().any(|item| item == bundle));
+            }
         }
+        let loaded = self.ignored_bundles()?;
+        let matched = loaded.iter().any(|item| item == bundle);
+        *self.ignored_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(loaded);
+        Ok(matched)
+    }
+
+    /// 编辑文本/链接条目的内容，重新计算类型、预览、哈希与大小，并清除已失效的富文本表示。
+    pub fn update_text(&self, id: i64, text: &str) -> Result<(), UpdateTextError> {
+        if text.trim().is_empty() {
+            return Err(UpdateTextError::Empty);
+        }
+        let hash = hash_text(text);
+        let byte_size = text.len() as i64;
         let (stored, truncated) = truncate_text(text, TEXT_LIMIT);
         let kind = kind_for_text(&stored);
         let preview = preview_for_text(&stored);
-        let hash = hash_text(&stored);
-        let byte_size = stored.len() as i64;
+
         let conn = self.lock();
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        if let Some(existing_id) = tx
+            .query_row(
+                "SELECT id FROM clips WHERE hash = ?1 AND id != ?2",
+                params![hash, id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Err(UpdateTextError::Duplicate(existing_id));
+        }
+        tx.execute(
             "UPDATE clips
              SET kind = ?1, content = ?2, preview = ?3, hash = ?4,
                  byte_size = ?5, truncated = ?6
@@ -511,6 +573,8 @@ impl Store {
                 id
             ],
         )?;
+        tx.execute("DELETE FROM clip_formats WHERE clip_id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -534,7 +598,7 @@ impl Store {
         let count = conn.execute("DELETE FROM clips", [])?;
         drop(conn);
         for path in images.into_iter().flatten() {
-            let _ = std::fs::remove_file(path);
+            remove_image_files(&path);
         }
         Ok(count)
     }
@@ -563,25 +627,83 @@ impl Store {
         Ok(deleted)
     }
 
+    /// 清理 `images/` 目录下未被任何历史条目引用的孤立缓存图片。
+    pub fn cleanup_orphan_images(&self) -> rusqlite::Result<usize> {
+        let referenced: HashSet<String> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare("SELECT image_path FROM clips WHERE image_path IS NOT NULL")?;
+            let paths: Vec<String> = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut names = HashSet::with_capacity(paths.len() * 2);
+            for path in paths {
+                if let Some(name) = Path::new(&path).file_name().and_then(|s| s.to_str()) {
+                    names.insert(name.to_string());
+                }
+                let thumb = thumb_path_for(&path);
+                if let Some(name) = Path::new(&thumb).file_name().and_then(|s| s.to_str()) {
+                    names.insert(name.to_string());
+                }
+            }
+            names
+        };
+
+        let images_dir = self.dir.join("images");
+        let Ok(entries) = std::fs::read_dir(&images_dir) else {
+            return Ok(0);
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".png") && !referenced.contains(name) {
+                if std::fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     fn remove_matching(
         &self,
         sql: &str,
         args: impl rusqlite::Params,
     ) -> rusqlite::Result<usize> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(sql)?;
-        let rows: Vec<(i64, Option<String>)> = stmt
-            .query_map(args, |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        drop(stmt);
-        for (id, image_path) in &rows {
-            conn.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
+        let rows: Vec<(i64, Option<String>)> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(sql)?;
+            let rows: Vec<(i64, Option<String>)> = stmt
+                .query_map(args, |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            drop(stmt);
+            if rows.is_empty() {
+                return Ok(0);
+            }
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut del = tx.prepare("DELETE FROM clips WHERE id = ?1")?;
+                for (id, _) in &rows {
+                    del.execute(params![id])?;
+                }
+            }
+            tx.commit()?;
+            rows
+        };
+        for (_, image_path) in rows.iter() {
             if let Some(path) = image_path {
-                let _ = std::fs::remove_file(path);
+                remove_image_files(path);
             }
         }
         Ok(rows.len())
     }
+}
+
+fn remove_image_files(path: &str) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(thumb_path_for(path));
 }
 
 impl Store {
@@ -1102,6 +1224,59 @@ mod format_tests {
         let clip = store.list(1).unwrap().remove(0);
         store.delete(clip.id).unwrap();
         assert!(store.formats_for(clip.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn updating_text_clears_stale_formats_and_detects_duplicates() {
+        let store = store();
+        store.capture(rich("first"), 1).unwrap();
+        store.capture(rich("second"), 2).unwrap();
+        let clips = store.list(10).unwrap();
+        let second_id = clips[0].id;
+        let first_id = clips[1].id;
+
+        assert!(matches!(
+            store.update_text(second_id, "   "),
+            Err(UpdateTextError::Empty)
+        ));
+        match store.update_text(second_id, "first") {
+            Err(UpdateTextError::Duplicate(dup_id)) => assert_eq!(dup_id, first_id),
+            other => panic!("expected duplicate error, got {other:?}"),
+        }
+
+        store.update_text(second_id, "edited plain").unwrap();
+        assert!(store.formats_for(second_id).unwrap().is_empty());
+
+        let long_a = format!("{}tail-a", "x".repeat(TEXT_LIMIT));
+        let long_b = format!("{}tail-b", "x".repeat(TEXT_LIMIT));
+        store.capture(Snapshot { text: Some(long_a), ..Default::default() }, 3).unwrap();
+        assert!(store.update_text(second_id, &long_b).is_ok());
+    }
+
+    #[test]
+    fn cleanup_orphan_images_preserves_referenced_and_thumbs() {
+        let store = store();
+        store
+            .capture(
+                Snapshot {
+                    image_png: Some(vec![0x89, b'P', b'N', b'G']),
+                    image_size: Some((10, 10)),
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        let kept_path = store.list(1).unwrap().remove(0).image_path.unwrap();
+        let kept_thumb = thumb_path_for(&kept_path);
+        std::fs::write(&kept_thumb, [1, 2, 3]).unwrap();
+
+        let orphan = store.dir.join("images").join("orphan.png");
+        std::fs::write(&orphan, [9, 9, 9]).unwrap();
+
+        assert_eq!(store.cleanup_orphan_images().unwrap(), 1);
+        assert!(Path::new(&kept_path).exists());
+        assert!(Path::new(&kept_thumb).exists());
+        assert!(!orphan.exists());
     }
 }
 

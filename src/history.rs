@@ -69,10 +69,15 @@ fn migrate_image_dimensions(store: &Store) {
 /// 打开（或复用）全局历史库。没有数据目录时返回 `None`。
 pub fn init() -> Option<Arc<Store>> {
     STORE
-        .get_or_init(|| match data_dir() {
+        .get_or_init(|| match data_directory() {
             Some(dir) => match Store::open(&dir) {
                 Ok(store) => {
                     log::info!("history database at {}", dir.join("history.db").display());
+                    if let Ok(removed) = store.cleanup_orphan_images() {
+                        if removed > 0 {
+                            log::info!("removed {removed} orphan cached image(s)");
+                        }
+                    }
                     let store = Arc::new(store);
                     #[cfg(target_os = "macos")]
                     migrate_image_dimensions(&store);

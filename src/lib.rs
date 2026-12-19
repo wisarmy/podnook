@@ -102,8 +102,11 @@ fn apply_window_behavior() {
         let behavior = NSWindowCollectionBehavior::MoveToActiveSpace
             | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::IgnoresCycle;
+        // 仅作用于当前可见且处于浮动层级的面板窗口，避免覆盖隐藏宿主窗口或失焦降级后的设置窗口。
         for window in app.windows().iter() {
-            window.setCollectionBehavior(behavior);
+            if window.isVisible() && window.level() > 0 {
+                window.setCollectionBehavior(behavior);
+            }
         }
     });
 }
@@ -126,6 +129,7 @@ fn open_panel_once() {
             // 点到别处就收起面板（不销毁，下次呼出保留状态）。
             let hidden = window.clone();
             window.on_focus_change(move |focused| {
+                ui::set_panel_visible(focused);
                 if !focused {
                     hidden.hide();
                 }
@@ -146,6 +150,7 @@ pub fn show_panel() {
     crate::paste::remember_frontmost();
     // 同一时间只显示 Podnook 的一个窗口：呼出剪贴板时收起设置。
     hide_settings();
+    ui::set_panel_visible(true);
     PANEL.with(|panel| match panel.borrow().as_ref() {
         Some(window) => {
             window.focus();
@@ -160,6 +165,7 @@ pub fn show_panel() {
 
 /// 收起面板。
 pub fn hide_panel() {
+    ui::set_panel_visible(false);
     PANEL.with(|panel| match panel.borrow().as_ref() {
         Some(window) => window.hide(),
         None => main_window().hide(),
@@ -168,6 +174,7 @@ pub fn hide_panel() {
 
 /// 收起设置窗口（保留窗口，下次打开时恢复位置和状态）。
 pub fn hide_settings() {
+    ui::set_settings_visible(false);
     SETTINGS_WINDOW.with(|slot| {
         if let Some(window) = slot.borrow().as_ref() {
             if window.state().is_some_and(|state| state.visible) {
@@ -193,7 +200,7 @@ fn setup_system() {
         settings::DEFAULT_HOTKEY
     };
     // 语言先于任何界面文案生效。
-    locale::apply(store.as_deref());
+    locale::apply_initial(store.as_deref());
     register_hotkey(configured);
 }
 
@@ -266,6 +273,7 @@ pub fn open_settings() {
         return;
     }
     hide_panel();
+    ui::set_settings_visible(true);
     if let Some(window) = SETTINGS_WINDOW.with(|slot| slot.borrow().as_ref().cloned()) {
         if window.state().is_some() {
             // 之前失去焦点时降到了普通层级，先浮起来再聚焦。

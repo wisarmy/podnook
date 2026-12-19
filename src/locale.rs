@@ -49,6 +49,14 @@ pub fn current(store: Option<&Store>) -> Choice {
         .unwrap_or(Choice::System)
 }
 
+/// 启动时按已保存的偏好初始化语言；默认跟随系统时无需重复写全局信号。
+pub fn apply_initial(store: Option<&Store>) {
+    let choice = current(store);
+    if choice != Choice::System {
+        set_locale(choice.locale());
+    }
+}
+
 /// 应用当前语言。托盘与窗口标题不在这里重装：`set_tray` 的回调绑在调用它的
 /// owner 上，必须由 App 组件的 effect 触发，否则设置视图一重建菜单就失效。
 pub fn apply(store: Option<&Store>) {

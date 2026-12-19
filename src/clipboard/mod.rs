@@ -4,7 +4,7 @@
 
 mod macos;
 
-pub use macos::{image_file_size, read_snapshot, write_files, write_text_formats};
+pub use macos::{image_file_size, read_snapshot, write_files, write_image_file, write_text_formats};
 
 use std::sync::{Arc, Once};
 use std::thread;
@@ -40,7 +40,9 @@ fn run(store: Arc<Store>) {
             continue;
         }
         last = count;
-        let Some(snapshot) = macos::read_snapshot() else {
+        let Some(snapshot) = macos::read_snapshot_filtered(|bundle| {
+            store.is_bundle_ignored(bundle).unwrap_or(false)
+        }) else {
             continue;
         };
         if let Err(e) = store.capture(snapshot, now_secs()) {
