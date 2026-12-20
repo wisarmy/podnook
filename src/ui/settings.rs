@@ -675,11 +675,29 @@ fn settings_ui(state: SettingsState) -> View {
                 .text_color(theme::muted_fg()),
         ));
 
+    let title_bar = view()
+        .window_drag(true)
+        .h(px(38.0))
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .border_b_1()
+        .border_color(theme::border())
+        .child(
+            text(t!("app.settings_title"))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::fg()),
+        );
+
     view()
         .flex_1()
+        .flex_col()
         .macos_backdrop(super::glass_backdrop())
         .bg(theme::glass_bg())
         .text_color(theme::fg())
+        .child(title_bar)
         .child(scroll().flex_1().child(
             view()
                 .flex_col()

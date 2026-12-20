@@ -20,7 +20,10 @@ mod ui;
 use std::cell::RefCell;
 use std::time::Duration;
 
-use nsh_core::desktop::{WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel, Workspaces};
+use nsh_core::desktop::{
+    TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle, WindowKind, WindowLevel,
+    Workspaces,
+};
 use nsh_core::element::desktop::{
     MenuItem, WindowRef, main_window, open_window, quit, register_global_shortcut, set_tray, tray,
     unregister_all_global_shortcuts, window as panel_window,
@@ -290,12 +293,17 @@ pub fn open_settings() {
         }
     }
 
+    let mut title_bar = TitleBarOptions::default();
+    title_bar.style = TitleBarStyle::Hidden;
+    title_bar.height = Some(px(38.0));
+
     let mut attributes = WindowAttributes::default();
     attributes.activate = Some(false);
     attributes.focusable = Some(true);
     attributes.resizable = Some(false);
     attributes.close_on_escape = Some(false);
     attributes.transparent = Some(true);
+    attributes.title_bar = Some(title_bar);
     attributes.level = Some(WindowLevel::Floating);
     attributes.workspaces = Some(Workspaces::All);
 
