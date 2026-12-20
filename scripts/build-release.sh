@@ -89,6 +89,7 @@ TXT
     DMG="$OUT_DIR/Podnook-$VERSION-$ARCH.dmg"
     hdiutil create -volname "Podnook" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
     shasum -a 256 "$DMG" > "$DMG.sha256"
+    rm -rf "$PKG_DIR" "$STAGE"
 done
 
 echo "✓ 完成："

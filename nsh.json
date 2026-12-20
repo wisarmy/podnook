@@ -36,6 +36,11 @@
     "application": true,
     "windows": true,
     "statusBar": true,
-    "clipboard": true
+    "clipboard": true,
+    "fs": {
+      "read": [
+        "${dataDir}"
+      ]
+    }
   }
 }

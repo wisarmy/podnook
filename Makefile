@@ -1,6 +1,6 @@
 export PATH := $(HOME)/.local/bin:$(PATH)
 
-.PHONY: install signing release-signing screenshot check test strings run
+.PHONY: install signing release-signing screenshot check test test-seeded strings run
 
 install:
 	./scripts/install.sh
@@ -23,6 +23,9 @@ strings:
 test: strings
 	cargo test -p podnook-core
 	nsh test
+
+test-seeded:
+	./scripts/test-seeded.sh
 
 run:
 	nsh run

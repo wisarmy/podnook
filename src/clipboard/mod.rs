@@ -17,9 +17,13 @@ use podnook_core::{db::Store, now_secs, POLL_MS};
 
 static STARTED: Once = Once::new();
 
-/// 启动监听线程（幂等）。没有数据目录时不启动。
+/// 启动监听线程（幂等）。无真实桌面数据目录（如 headless 测试）时不启动系统剪贴板监听。
 pub fn start_collector() {
     STARTED.call_once(|| {
+        if nsh_core::element::data_dir().is_none() {
+            log::debug!("clipboard collector skipped in headless runner");
+            return;
+        }
         let Some(store) = crate::history::init() else {
             log::debug!("clipboard collector not started: no data directory");
             return;
