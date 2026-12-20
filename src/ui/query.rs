@@ -12,7 +12,7 @@ use podnook_core::{Clip, ClipKind, Snippet};
 use super::{Row, Source, State};
 
 pub(super) fn load_clips(store: &Store) -> Vec<Arc<Clip>> {
-    match store.list(1000) {
+    match store.list(i64::MAX) {
         Ok(clips) => clips.into_iter().map(Arc::new).collect(),
         Err(e) => {
             log::error!("list history: {e}");

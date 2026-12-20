@@ -72,7 +72,7 @@ fn backfill_image_thumbnails(store: Arc<Store>) {
         .name("podnook-thumbs".into())
         .spawn(move || {
             use podnook_core::ClipKind;
-            let Ok(clips) = store.list(1000) else {
+            let Ok(clips) = store.list(i64::MAX) else {
                 return;
             };
             for clip in clips {
