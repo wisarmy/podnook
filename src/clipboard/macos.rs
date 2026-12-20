@@ -6,11 +6,13 @@ use nsh_platform_macos::objc2::rc::{autoreleasepool, Retained};
 use nsh_platform_macos::objc2::runtime::{AnyObject, ProtocolObject};
 use nsh_platform_macos::objc2::AnyThread;
 use nsh_platform_macos::objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSPasteboard,
-    NSPasteboardItem, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+    NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSGraphicsContext,
+    NSPasteboard, NSPasteboardItem, NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting, NSWorkspace,
 };
-use nsh_platform_macos::objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
+use nsh_platform_macos::objc2_foundation::{
+    NSArray, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSURL,
+};
 
 use podnook_core::Snapshot;
 
@@ -116,8 +118,9 @@ fn read_snapshot_inner(is_ignored: impl FnOnce(&str) -> bool) -> Option<Snapshot
     }
 
     if types.iter().any(|t| t == PNG_TYPE || t == TIFF_TYPE) {
-        if let Some((png, size)) = image_png(&pasteboard) {
+        if let Some((png, thumb, size)) = image_png(&pasteboard) {
             snapshot.image_png = Some(png);
+            snapshot.image_thumb_png = thumb;
             snapshot.image_size = Some(size);
             return Some(snapshot);
         }
@@ -167,22 +170,96 @@ fn file_paths(pasteboard: &NSPasteboard) -> Vec<String> {
     paths
 }
 
-/// 图片的 PNG 字节与像素尺寸；只有 TIFF 时先转 PNG。
-fn image_png(pasteboard: &NSPasteboard) -> Option<(Vec<u8>, (u32, u32))> {
+const THUMB_PX: isize = 52;
+
+/// 图片的 PNG 字节、列表微缩略图与逻辑尺寸；只有 TIFF 时先转 PNG。
+fn image_png(pasteboard: &NSPasteboard) -> Option<(Vec<u8>, Option<Vec<u8>>, (u32, u32))> {
     if let Some(data) = pasteboard.dataForType(pb_type_png()) {
         let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data)?;
-        return Some((data.to_vec(), size_of(&rep)));
+        let thumb = thumbnail_png(&rep);
+        return Some((data.to_vec(), thumb, size_of(&rep)));
     }
 
     let data = pasteboard.dataForType(pb_type_tiff())?;
     let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data)?;
     let size = size_of(&rep);
+    let thumb = thumbnail_png(&rep);
     let properties: Retained<NSDictionary<NSBitmapImageRepPropertyKey, AnyObject>> =
         NSDictionary::from_slices::<NSBitmapImageRepPropertyKey>(&[], &[]);
     let png = unsafe {
         rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
     }?;
-    Some((png.to_vec(), size))
+    Some((png.to_vec(), thumb, size))
+}
+
+/// 生成居中裁切的 52×52 PNG 微缩略图（适配 26×26pt Retina 列表图标）；本身够小的图无需重复存储。
+fn thumbnail_png(rep: &NSBitmapImageRep) -> Option<Vec<u8>> {
+    let pw = rep.pixelsWide();
+    let ph = rep.pixelsHigh();
+    if pw <= 0 || ph <= 0 || (pw <= 64 && ph <= 64) {
+        return None;
+    }
+    let color_space = NSString::from_str("NSCalibratedRGBColorSpace");
+    let thumb = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            THUMB_PX,
+            THUMB_PX,
+            8,
+            4,
+            true,
+            false,
+            &color_space,
+            0,
+            0,
+        )
+    }?;
+    let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&thumb)?;
+    let target = THUMB_PX as f64;
+    let scale = (target / pw as f64).max(target / ph as f64);
+    let draw_w = (pw as f64) * scale;
+    let draw_h = (ph as f64) * scale;
+    let draw_x = (target - draw_w) * 0.5;
+    let draw_y = (target - draw_h) * 0.5;
+
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&ctx));
+    let drawn = rep.drawInRect(NSRect::new(
+        NSPoint::new(draw_x, draw_y),
+        NSSize::new(draw_w, draw_h),
+    ));
+    ctx.flushGraphics();
+    NSGraphicsContext::restoreGraphicsState_class();
+    if !drawn {
+        return None;
+    }
+    let properties: Retained<NSDictionary<NSBitmapImageRepPropertyKey, AnyObject>> =
+        NSDictionary::from_slices::<NSBitmapImageRepPropertyKey>(&[], &[]);
+    let png = unsafe {
+        thumb.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+    }?;
+    Some(png.to_vec())
+}
+
+/// 为缺少微缩略图的存量缓存图片补齐 `.thumb.png`。
+pub fn ensure_thumbnail_for_file(path: &str) {
+    let thumb_path = podnook_core::thumb_path_for(path);
+    if std::path::Path::new(&thumb_path).exists() {
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    autoreleasepool(|_| {
+        let data = NSData::with_bytes(&bytes);
+        let Some(rep) = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data) else {
+            return;
+        };
+        if let Some(thumb) = thumbnail_png(&rep) {
+            let _ = std::fs::write(&thumb_path, thumb);
+        }
+    });
 }
 
 fn size_of(rep: &NSBitmapImageRep) -> (u32, u32) {
@@ -294,12 +371,59 @@ pub fn write_png_bytes(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::PRIVATE_TYPES;
+    use super::*;
 
     #[test]
     fn private_markers_cover_the_common_ones() {
         assert!(PRIVATE_TYPES.contains(&"org.nspasteboard.ConcealedType"));
         assert!(PRIVATE_TYPES.contains(&"org.nspasteboard.TransientType"));
         assert!(PRIVATE_TYPES.contains(&"org.nspasteboard.AutoGeneratedType"));
+    }
+
+    #[test]
+    fn generates_square_png_thumbnail_for_large_images() {
+        autoreleasepool(|_| {
+            let color_space = NSString::from_str("NSCalibratedRGBColorSpace");
+            let large = unsafe {
+                NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                    NSBitmapImageRep::alloc(),
+                    std::ptr::null_mut(),
+                    240,
+                    160,
+                    8,
+                    4,
+                    true,
+                    false,
+                    &color_space,
+                    0,
+                    0,
+                )
+            }
+            .expect("bitmap allocated");
+            let thumb_bytes = thumbnail_png(&large).expect("thumbnail generated");
+            let data = NSData::with_bytes(&thumb_bytes);
+            let decoded =
+                NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data).expect("valid png");
+            assert_eq!(decoded.pixelsWide(), THUMB_PX);
+            assert_eq!(decoded.pixelsHigh(), THUMB_PX);
+
+            let tiny = unsafe {
+                NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                    NSBitmapImageRep::alloc(),
+                    std::ptr::null_mut(),
+                    32,
+                    32,
+                    8,
+                    4,
+                    true,
+                    false,
+                    &color_space,
+                    0,
+                    0,
+                )
+            }
+            .expect("tiny bitmap allocated");
+            assert!(thumbnail_png(&tiny).is_none());
+        });
     }
 }

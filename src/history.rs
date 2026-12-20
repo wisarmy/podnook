@@ -66,6 +66,31 @@ fn migrate_image_dimensions(store: &Store) {
     let _ = store.set_setting(KEY, "1");
 }
 
+#[cfg(target_os = "macos")]
+fn backfill_image_thumbnails(store: Arc<Store>) {
+    std::thread::Builder::new()
+        .name("podnook-thumbs".into())
+        .spawn(move || {
+            use podnook_core::ClipKind;
+            let Ok(clips) = store.list(1000) else {
+                return;
+            };
+            for clip in clips {
+                if clip.kind != ClipKind::Image {
+                    continue;
+                }
+                let Some(path) = clip.image_path.as_deref() else {
+                    continue;
+                };
+                if clip.image_w.unwrap_or(0) <= 64 && clip.image_h.unwrap_or(0) <= 64 {
+                    continue;
+                }
+                crate::clipboard::ensure_thumbnail_for_file(path);
+            }
+        })
+        .ok();
+}
+
 /// 打开（或复用）全局历史库。没有数据目录时返回 `None`。
 pub fn init() -> Option<Arc<Store>> {
     STORE
@@ -80,7 +105,10 @@ pub fn init() -> Option<Arc<Store>> {
                     }
                     let store = Arc::new(store);
                     #[cfg(target_os = "macos")]
-                    migrate_image_dimensions(&store);
+                    {
+                        migrate_image_dimensions(&store);
+                        backfill_image_thumbnails(Arc::clone(&store));
+                    }
                     Some(store)
                 }
                 Err(e) => {

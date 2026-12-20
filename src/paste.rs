@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use nsh_platform_macos::objc2::rc::Retained;
+use nsh_platform_macos::objc2::rc::{autoreleasepool, Retained};
 use nsh_platform_macos::objc2_app_kit::{
     NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
 };
@@ -72,19 +72,35 @@ pub fn remember_frontmost() {
     }
 }
 
-/// 面板已经隐藏后调用：恢复前台 App，再合成 ⌘V。
+/// 面板已经隐藏后调用：按需激活目标前台 App，一就绪立即合成 ⌘V。
 pub fn paste_after_hide() {
     if !is_trusted() {
         return;
     }
     thread::spawn(|| {
-        thread::sleep(Duration::from_millis(120));
+        // 等待主线程提交面板隐藏，避免按键仍落到即将消失的浮层上。
+        thread::sleep(Duration::from_millis(15));
         let pid = PREVIOUS_PID.load(Ordering::Relaxed);
         if pid > 0 {
-            if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-                let _ = app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
-            }
-            thread::sleep(Duration::from_millis(100));
+            autoreleasepool(|_| {
+                if let Some(app) =
+                    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                {
+                    let _ = app.activateWithOptions(
+                        NSApplicationActivationOptions::ActivateAllWindows,
+                    );
+                    for _ in 0..18 {
+                        let front_matches = NSWorkspace::sharedWorkspace()
+                            .frontmostApplication()
+                            .is_some_and(|front| front.processIdentifier() == pid);
+                        if front_matches && app.isActive() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            });
+            thread::sleep(Duration::from_millis(15));
         }
         post_cmd_v();
     });

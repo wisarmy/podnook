@@ -32,6 +32,7 @@ panel:
   empty_snippets: "No snippets yet. Press ⌘N to create one."
   actions: "Actions"
   empty: "Copy something and it will show up here."
+  no_results: "No matching items"
   no_actions: "No matching actions"
   search_actions: "Search actions…"
   truncated_note: "Too long: only the first %{size} were saved."

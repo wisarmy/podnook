@@ -32,6 +32,7 @@ panel:
   empty_snippets: "还没有片段，按 ⌘N 新建"
   actions: "操作"
   empty: "复制点什么，就会出现在这里"
+  no_results: "没有匹配的记录"
   no_actions: "没有匹配的操作"
   search_actions: "搜索操作…"
   truncated_note: "内容过长，仅保存了前 %{size}。"

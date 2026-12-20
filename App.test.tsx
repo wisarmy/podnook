@@ -23,3 +23,16 @@ test("follows a Chinese system language", async () => {
   expect(app.texts()).toContain("0");
   expect(app.texts()).toContain("复制点什么，就会出现在这里");
 });
+
+test("distinguishes empty history from empty filter results", async () => {
+  const app = await open(".", { width: 980, height: 640, platform: "macos" });
+  expect(app.texts()).toContain("Copy something and it will show up here.");
+
+  await app.press("text:Image");
+  await app.wait(200);
+  expect(app.texts()).toContain("No matching items");
+
+  await app.press("text:All");
+  await app.wait(200);
+  expect(app.texts()).toContain("Copy something and it will show up here.");
+});

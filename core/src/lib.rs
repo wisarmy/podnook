@@ -74,6 +74,8 @@ impl ClipKind {
 pub struct Snapshot {
     pub text: Option<String>,
     pub image_png: Option<Vec<u8>>,
+    /// 列表展示用的微缩略图 PNG 字节（可选，无则回退原图）。
+    pub image_thumb_png: Option<Vec<u8>>,
     /// 图片像素尺寸 `(宽, 高)`。
     pub image_size: Option<(u32, u32)>,
     /// 文件条目的路径（已从 file URL 解出）。

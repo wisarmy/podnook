@@ -259,7 +259,11 @@ impl Store {
                 log::error!("write image {}: {e}", path.display());
                 return Ok(None);
             }
-            image_path = Some(path.to_string_lossy().to_string());
+            let path_str = path.to_string_lossy().to_string();
+            if let Some(thumb) = snapshot.image_thumb_png.as_deref() {
+                let _ = std::fs::write(thumb_path_for(&path_str), thumb);
+            }
+            image_path = Some(path_str);
         }
 
         let (image_w, image_h) = match snapshot.image_size {

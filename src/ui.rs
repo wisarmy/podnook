@@ -15,7 +15,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use nsh_base::input;
-use nsh_core::element::{LinkedSignal, linked_signal};
+use nsh_core::element::{
+    LinkedSignal, ListLayout, Percentage, ViewableItems, linked_signal, list, open_url,
+};
 use nsh_core::keymap::When;
 use nsh_core::prelude::*;
 use nsh_core::{
@@ -42,11 +44,10 @@ thread_local! {
     static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
     /// 面板当前是否可见：隐藏期间停掉后台轮询定时器。
     static PANEL_VISIBLE: std::cell::RefCell<Option<Signal<bool>>> = const { std::cell::RefCell::new(None) };
-    /// 历史列表的滚动容器：删掉最后一条时把滚动条真正拉回顶部。
+    /// 历史列表的虚拟列表容器：用于滚动回顶部或把选中索引滚入视野。
     static SIDEBAR: std::cell::RefCell<Option<ElementRef>> = const { std::cell::RefCell::new(None) };
-    /// 历史列表每一行的 ref：选中项变化时把它滚进视野。
-    static ROW_REFS: std::cell::RefCell<std::collections::HashMap<i64, ElementRef>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// 虚拟列表当前可见的首尾行索引。
+    static SIDEBAR_VIEWABLE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     /// 下次呼出是否回到默认选中：只有 Esc 收起时才重置，点别处消失则保留。
     static RESET_ON_SHOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -60,10 +61,6 @@ pub fn set_panel_visible(visible: bool) {
     });
 }
 
-fn row_ref(id: i64) -> ElementRef {
-    ROW_REFS.with(|refs| *refs.borrow_mut().entry(id).or_insert_with(element_ref))
-}
-
 fn set_selected(state: &State, id: Option<i64>) {
     state.selected_hint.replace(id);
     let resolved = match id {
@@ -74,11 +71,11 @@ fn set_selected(state: &State, id: Option<i64>) {
     state.selected.set(resolved);
 }
 
-/// 选中某条并把它带进视野（Rolling 到起点对齐：首行即顶部）。
+/// 选中某条并按虚拟列表索引把它滚进视野。
 fn select_and_reveal(state: &State, id: Option<i64>) {
     set_selected(state, id);
     if let Some(id) = state.selected.get_untracked() {
-        reveal_row(id);
+        reveal_row(state, id);
     }
 }
 
@@ -93,11 +90,46 @@ fn scroll_sidebar_to_top() {
     });
 }
 
-/// 把某一行滚进视野：延后一帧，等新布局提交后再滚。
-fn reveal_row(id: i64) {
-    let row = row_ref(id);
+fn row_index_of(rows: &[Row], target_id: i64) -> Option<usize> {
+    rows.iter().position(|row| match row {
+        Row::Clip(clip) => clip.id == target_id,
+        Row::Snippet(snippet) => snippet.id == target_id,
+        Row::Section(_) => false,
+    })
+}
+
+/// 把目标条目所在虚拟列表行滚进视野：已在视野中间时不跳动，首条回到列表顶端露出分组头。
+fn reveal_row(state: &State, id: i64) {
+    let (index, is_first_item) = state.rows.with_untracked(|rows| {
+        let index = row_index_of(rows, id);
+        let is_first = visible_ids(rows).first().copied() == Some(id);
+        (index, is_first)
+    });
+    let Some(index) = index else {
+        return;
+    };
     set_timeout(Duration::from_millis(0), move || {
-        row.reveal(RevealOptions::default())
+        SIDEBAR.with(|slot| {
+            let Some(scroll) = slot.borrow().as_ref().copied() else {
+                return;
+            };
+            if is_first_item && index <= 1 {
+                scroll.scroll_to_offset(px(0.0), false);
+                return;
+            }
+            match SIDEBAR_VIEWABLE.with(|cell| cell.get()) {
+                Some((first, last)) => {
+                    if index <= first {
+                        scroll.scroll_to_index(index as u32, Percentage(0.0), px(8.0), false);
+                    } else if index >= last {
+                        scroll.scroll_to_index(index as u32, Percentage(1.0), px(-8.0), false);
+                    }
+                }
+                None => {
+                    scroll.scroll_to_index(index as u32, Percentage(0.5), px(0.0), false);
+                }
+            }
+        });
     });
 }
 
@@ -665,7 +697,7 @@ fn open_selected(state: &State) {
     match clip.kind {
         ClipKind::Link => {
             if let Some(url) = &clip.content {
-                crate::paste::open_external(url);
+                let _ = open_url(url.trim());
             }
         }
         ClipKind::File => {
@@ -960,16 +992,6 @@ fn reload(state: &State, store: &Store) {
     let clips = load_clips(store);
     let snippets = load_snippets(store);
     state.last_gen.replace(crate::history::generation());
-    ROW_REFS.with(|refs| {
-        let mut live = std::collections::HashSet::with_capacity(clips.len() + snippets.len());
-        for clip in &clips {
-            live.insert(clip.id);
-        }
-        for snippet in &snippets {
-            live.insert(snippet.id);
-        }
-        refs.borrow_mut().retain(|id, _| live.contains(id));
-    });
     batch(|| {
         state.clips.set(clips);
         state.snippets.set(snippets);
@@ -2229,7 +2251,7 @@ fn delete_selected(state: &State, store: Option<&Store>) {
         set_selected(state, next);
         if jump_to_top {
             if let Some(id) = next {
-                reveal_row(id);
+                reveal_row(state, id);
             }
         }
         flash(state, t!("flash.deleted"));
@@ -2415,9 +2437,16 @@ enum RowKey {
     Snippet(i64),
 }
 
+fn row_key(row: &Row) -> RowKey {
+    match row {
+        Row::Section(label) => RowKey::Section(label.clone()),
+        Row::Clip(clip) => RowKey::Clip(clip.id),
+        Row::Snippet(snippet) => RowKey::Snippet(snippet.id),
+    }
+}
+
 fn sidebar(state: State) -> impl IntoElement {
     let rows = state.rows;
-    let selected = state.selected;
     let scroll_ref = element_ref();
     SIDEBAR.with(|slot| *slot.borrow_mut() = Some(scroll_ref));
     view()
@@ -2427,196 +2456,195 @@ fn sidebar(state: State) -> impl IntoElement {
         .border_r(px(1.0))
         .border_r_color(theme::border())
         .child(
-            scroll().element_ref(&scroll_ref).flex_1().child(
-                view().flex_col().py_2().child(each(
-                    move || rows.get(),
-                    |row| match row {
-                        Row::Section(label) => RowKey::Section(label.clone()),
-                        Row::Clip(clip) => RowKey::Clip(clip.id),
-                        Row::Snippet(snippet) => RowKey::Snippet(snippet.id),
-                    },
-                    move |row, _index| match row.get() {
-                        Row::Section(label) => view().px_4().pt_4().pb_2().child(
-                            text(label)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+            list(
+                move || rows.with(|r| r.len()),
+                move |at| {
+                    let row_state = state.clone();
+                    dynamic(move || {
+                        let current = rows.with(|r| r.get(at.index()).cloned());
+                        match current {
+                            Some(row) => render_sidebar_row(&row_state, row),
+                            None => view().into_element(),
+                        }
+                    })
+                },
+            )
+            .element_ref(&scroll_ref)
+            .flex_1()
+            .content_padding_y(px(8.0))
+            .estimated_item_size(px(42.0))
+            .key_at(move |index| rows.with(|r| r.get(index).map(row_key)))
+            .on_viewable_items_change(|items: &ViewableItems| {
+                SIDEBAR_VIEWABLE.with(|cell| cell.set(items.viewable));
+            }),
+        )
+}
+
+fn render_sidebar_row(state: &State, row: Row) -> AnyElement {
+    let selected = state.selected;
+    match row {
+        Row::Section(label) => view()
+            .px_4()
+            .pt_4()
+            .pb_2()
+            .child(
+                text(label)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::muted_fg()),
+            )
+            .into_element(),
+        Row::Clip(clip) => {
+            let id = clip.id;
+            let row_state = state.clone();
+            let menu_state = state.clone();
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .mx_2()
+                .px_2()
+                .py_2()
+                .rounded(px(8.0))
+                .bg(move || {
+                    if selected.get() == Some(id) {
+                        theme::glass_accent()
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
+                .on_press(move |event: &PressEvent| {
+                    set_selected(&row_state, Some(id));
+                    if event.clicks >= 2 {
+                        if let Some(store) = crate::history::init() {
+                            let plain = prefer_plain(Some(store.as_ref()));
+                            activate_selected(&row_state, Some(store.as_ref()), true, plain);
+                        }
+                    }
+                })
+                .on_context_menu(move |_event: &nsh_core::ContextMenuEvent| {
+                    set_selected(&menu_state, Some(id));
+                    enter_action_mode(&menu_state, ActionMode::Main);
+                })
+                .child(icon_box(&clip))
+                .child(
+                    view().flex_1().child(
+                        text({
+                            let clip = Arc::clone(&clip);
+                            move || clip_title(&clip)
+                        })
+                        .truncate()
+                        .text_size(px(14.0))
+                        .text_color(move || {
+                            if selected.get() == Some(id) {
+                                theme::accent_fg()
+                            } else {
+                                theme::fg()
+                            }
+                        }),
+                    ),
+                )
+                .into_element()
+        }
+        Row::Snippet(snippet) => {
+            let id = snippet.id;
+            let row_state = state.clone();
+            let menu_state = state.clone();
+            let keyword = snippet.keyword.clone();
+            let name = snippet.name.clone();
+            let summary = preview_for_text(&snippet.content);
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .mx_2()
+                .px_2()
+                .py_2()
+                .rounded(px(8.0))
+                .bg(move || {
+                    if selected.get() == Some(id) {
+                        theme::glass_accent()
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
+                .on_press(move |event: &PressEvent| {
+                    set_selected(&row_state, Some(id));
+                    if event.clicks >= 2 {
+                        if let Some(store) = crate::history::init() {
+                            let plain = prefer_plain(Some(store.as_ref()));
+                            activate_selected(&row_state, Some(store.as_ref()), true, plain);
+                        }
+                    }
+                })
+                .on_context_menu(move |_event: &nsh_core::ContextMenuEvent| {
+                    set_selected(&menu_state, Some(id));
+                    enter_action_mode(&menu_state, ActionMode::Main);
+                })
+                .child(
+                    view()
+                        .size(px(26.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.0))
+                        .bg(theme::card())
+                        .border_1()
+                        .border_color(theme::border())
+                        .child(
+                            text("¶")
+                                .text_size(px(12.0))
                                 .text_color(theme::muted_fg()),
                         ),
-                        Row::Clip(clip) => {
-                            let id = clip.id;
-                            let row_state = state.clone();
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .flex_col()
+                        .gap_1()
+                        .child(
                             view()
-                                .element_ref(&row_ref(id))
                                 .flex_row()
                                 .items_center()
-                                .gap_3()
-                                .mx_2()
-                                .px_2()
-                                .py_2()
-                                .rounded(px(8.0))
-                                .bg(move || {
-                                    if selected.get() == Some(id) {
-                                        theme::glass_accent()
-                                    } else {
-                                        AdaptiveColor::TRANSPARENT
-                                    }
-                                })
-                                .on_press(move |event: &PressEvent| {
-                                    set_selected(&row_state, Some(id));
-                                    if event.clicks >= 2 {
-                                        if let Some(store) = crate::history::init() {
-                                            let plain = prefer_plain(Some(store.as_ref()));
-                                            activate_selected(&row_state, Some(store.as_ref()), true, plain);
-                                        }
-                                    }
-                                })
-                                .on_context_menu({
-                                    let menu_state = state.clone();
-                                    move |_event: &nsh_core::ContextMenuEvent| {
-                                        set_selected(&menu_state, Some(id));
-                                        enter_action_mode(&menu_state, ActionMode::Main);
-                                    }
-                                })
-                                .child(icon_box(&clip))
+                                .gap_2()
                                 .child(
-                                    view().flex_1().child(
-                                        text({
-                                            let clip = clip.clone();
-                                            move || clip_title(&clip)
-                                        })
+                                    text(name)
                                         .truncate()
-                                            .text_size(px(14.0))
-                                            .text_color(move || {
-                                                if selected.get() == Some(id) {
-                                                    theme::accent_fg()
-                                                } else {
-                                                    theme::fg()
-                                                }
-                                            }),
-                                    ),
+                                        .text_size(px(13.0))
+                                        .text_color(move || {
+                                            if selected.get() == Some(id) {
+                                                theme::accent_fg()
+                                            } else {
+                                                theme::fg()
+                                            }
+                                        }),
                                 )
-                        }
-                        Row::Snippet(snippet) => {
-                            let id = snippet.id;
-                            let row_state = state.clone();
-                            let snippets = state.snippets;
-                            let lookup = move |id: i64| {
-                                snippets
-                                    .with(|list| list.iter().find(|candidate| candidate.id == id).cloned())
-                            };
-                            view()
-                                .element_ref(&row_ref(id))
-                                .flex_row()
-                                .items_center()
-                                .gap_3()
-                                .mx_2()
-                                .px_2()
-                                .py_2()
-                                .rounded(px(8.0))
-                                .bg(move || {
-                                    if selected.get() == Some(id) {
-                                        theme::glass_accent()
-                                    } else {
-                                        AdaptiveColor::TRANSPARENT
-                                    }
-                                })
-                                .on_press(move |event: &PressEvent| {
-                                    set_selected(&row_state, Some(id));
-                                    if event.clicks >= 2 {
-                                        if let Some(store) = crate::history::init() {
-                                            let plain = prefer_plain(Some(store.as_ref()));
-                                            activate_selected(&row_state, Some(store.as_ref()), true, plain);
-                                        }
-                                    }
-                                })
-                                .on_context_menu({
-                                    let menu_state = state.clone();
-                                    move |_event: &nsh_core::ContextMenuEvent| {
-                                        set_selected(&menu_state, Some(id));
-                                        enter_action_mode(&menu_state, ActionMode::Main);
-                                    }
-                                })
-                                .child(
-                                    view()
-                                        .size(px(26.0))
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(7.0))
-                                        .bg(theme::card())
-                                        .border_1()
-                                        .border_color(theme::border())
-                                        .child(
-                                            text("¶")
-                                                .text_size(px(12.0))
-                                                .text_color(theme::muted_fg()),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    text(move || {
-                                                        lookup(id)
-                                                            .map(|current| current.name.clone())
-                                                            .unwrap_or_default()
-                                                    })
-                                                    .truncate()
-                                                    .text_size(px(13.0))
-                                                    .text_color(move || {
-                                                        if selected.get() == Some(id) {
-                                                            theme::accent_fg()
-                                                        } else {
-                                                            theme::fg()
-                                                        }
-                                                    }),
-                                                )
-                                                .child(
-                                                    dynamic(move || {
-                                                        let keyword = lookup(id)
-                                                            .map(|current| current.keyword.clone())
-                                                            .unwrap_or_default();
-                                                        if keyword.is_empty() {
-                                                            return view().into_element();
-                                                        }
-                                                        view()
-                                                            .px_1()
-                                                            .py(px(1.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(theme::glass_card())
-                                                            .border_1()
-                                                            .border_color(theme::border())
-                                                            .child(
-                                                                text(keyword).text_size(px(10.0)).text_color(
-                                                                    theme::muted_fg(),
-                                                                ),
-                                                            )
-                                                            .into_element()
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            text(move || {
-                                                lookup(id)
-                                                    .map(|current| preview_for_text(&current.content))
-                                                    .unwrap_or_default()
-                                            })
-                                            .truncate()
-                                                .text_size(px(11.0))
-                                                .text_color(theme::muted_fg()),
-                                        ),
-                                )
-                        }
-
-                    },
-                ))),
-        )
+                                .when(!keyword.is_empty(), |v| {
+                                    v.child(
+                                        view()
+                                            .px_1()
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme::glass_card())
+                                            .border_1()
+                                            .border_color(theme::border())
+                                            .child(
+                                                text(keyword)
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme::muted_fg()),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            text(summary)
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme::muted_fg()),
+                        ),
+                )
+                .into_element()
+        }
+    }
 }
 
 fn icon_box(clip: &Clip) -> impl IntoElement {
@@ -2631,8 +2659,14 @@ fn icon_box(clip: &Clip) -> impl IntoElement {
 
     if clip.kind == ClipKind::Image {
         if let Some(path) = &clip.image_path {
+            let thumb = podnook_core::thumb_path_for(path);
+            let display_path = if std::path::Path::new(&thumb).exists() {
+                thumb
+            } else {
+                path.clone()
+            };
             return base.overflow_hidden().child(
-                image(path.clone())
+                image(display_path)
                     .w(px(26.0))
                     .h(px(26.0))
                     .object_fit(ResizeMode::Cover),
@@ -2662,17 +2696,29 @@ fn preview_pane(state: State) -> impl IntoElement {
         .child(dynamic(move || preview_content(state.clone())))
 }
 
+fn is_filtered_view(state: &State) -> bool {
+    !state.query.get().trim().is_empty()
+        || (state.source.get() == Source::History && state.filter.get().is_some())
+}
+
 fn preview_content(state: State) -> impl IntoElement {
     let root = view().flex_1().flex_col();
     if state.source.get() == Source::Snippets {
         return root.child(snippet_preview(state.clone()));
     }
     match selected_clip(&state) {
-        None => root.items_center().justify_center().child(
-            text(t!("panel.empty"))
-                .text_size(px(13.0))
-                .text_color(theme::muted_fg()),
-        ),
+        None => {
+            let empty_text = if is_filtered_view(&state) {
+                t!("panel.no_results")
+            } else {
+                t!("panel.empty")
+            };
+            root.items_center().justify_center().child(
+                text(empty_text)
+                    .text_size(px(13.0))
+                    .text_color(theme::muted_fg()),
+            )
+        }
         Some(clip) => root
             .child(view().flex_1().p_6().child(preview_body(&clip)))
             .child(information(&clip)),
@@ -2683,8 +2729,13 @@ fn snippet_preview(state: State) -> impl IntoElement {
     let mut root = view().flex_1().flex_col();
     match selected_snippet(&state) {
         None => {
+            let empty_text = if is_filtered_view(&state) {
+                t!("panel.no_results")
+            } else {
+                t!("panel.empty_snippets")
+            };
             root = root.items_center().justify_center().child(
-                text(t!("panel.empty_snippets"))
+                text(empty_text)
                     .text_size(px(13.0))
                     .text_color(theme::muted_fg()),
             );
