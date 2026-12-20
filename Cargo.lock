@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-podnook"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "podnook-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "log",
  "rusqlite",
